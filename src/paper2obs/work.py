@@ -155,6 +155,21 @@ def clean_title(value: str | None) -> str | None:
     return None if is_id else title
 
 
+_FILENAME_TITLE = re.compile(r"\.(?:pdf|docx?|tex|dvi|ps|eps|rtf|odt|pptx?|xlsx?|zip|txt|md|html?|xml)$", re.I)
+_PLACEHOLDER_TITLE = re.compile(r"(?:untitled|document|manuscript|draft|final|preprint|template|slides?|presentation|"
+                                r"output|print|paper|latex|tex|word|ms\s?word)(?:\s*\d*)?", re.I)
+
+
+def clean_metadata_title(value: str | None) -> str | None:
+    """Document metadata is often a file name or an editor placeholder instead of the paper title."""
+    title = clean_title(value)
+    if title is None:
+        return None
+    if _FILENAME_TITLE.search(title) or "://" in title or _PLACEHOLDER_TITLE.fullmatch(title) or len(title.split()) < 2:
+        return None
+    return title
+
+
 def _title_info(markdown: str, blocks: list[Block], metadata_title: str | None = None) -> tuple[str | None, str | None]:
     tokens = MD.parse(markdown)
     for i, token in enumerate(tokens):
@@ -163,7 +178,7 @@ def _title_info(markdown: str, blocks: list[Block], metadata_title: str | None =
                 title_block = next((b.id for b in blocks if b.level == 1 and b.start == token.map[0]), None)
                 return title, title_block
             break
-    return clean_title(metadata_title), None
+    return clean_metadata_title(metadata_title), None
 
 
 def _digest(text: str) -> str:
@@ -183,6 +198,9 @@ def prepare(source: tuple[str, str], path: Path) -> Work:
         if not blocks:
             raise PaperError("未识别出可翻译的英文块，请检查 PDF 的文本层或原文语言。")
         title, title_block = _title_info(markdown, blocks, extracted.title)
+        warnings = list(extracted.warnings)
+        if title is None and extracted.title and clean_metadata_title(extracted.title) is None:
+            warnings.append("来源元数据题名看起来不是论文题名，已忽略；请用 --name 指定完整笔记名称。")
         meta = {
             "schema": 1,
             "source": {"kind": source[0], "locator": source[1], "extraction": extracted.kind},
@@ -192,7 +210,7 @@ def prepare(source: tuple[str, str], path: Path) -> Work:
             "source_sha256": _digest(markdown),
             "visuals": VISUAL_MODE,
             "page_ranges": extracted.page_ranges,
-            "warnings": extracted.warnings,
+            "warnings": warnings,
             "blocks": [asdict(b) for b in blocks],
         }
         (staging / "source.md").write_text(markdown, encoding="utf-8")

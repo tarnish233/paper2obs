@@ -5,7 +5,9 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 [ "$(uname -s):$(uname -m)" = Darwin:arm64 ] || fail "此发布包仅支持 Apple Silicon macOS（arm64）。"
 case "${HOME:-}" in /*) ;; *) fail "需要绝对路径的 HOME。" ;; esac
 bundle=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-IFS= read -r version < "$bundle/VERSION"
+version=""
+IFS= read -r version < "$bundle/VERSION" || true
+[ -n "$version" ] || fail "发布包缺少可用的 VERSION。"
 case "$version" in ''|.|..|*[!0-9A-Za-z.+_-]*) fail "发布包版本无效。" ;; esac
 
 root="$HOME/.local/share/paper2obs"

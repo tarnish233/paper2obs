@@ -186,7 +186,39 @@ def test_known_page_fallback_and_unknown_caption(tmp_path, monkeypatch):
     assert result.markdown.count('［未能定位原文图表截图］') == 1
     assert len(list(tmp_path.glob('*.png'))) == 1
     assert any('原 PDF 第 1 页' in w for w in result.warnings)
-    assert any('图 9未能' in w for w in result.warnings)
+    assert any('图 9 未能' in w for w in result.warnings)
+
+
+def test_uncaptioned_inline_images_stay_linked(tmp_path, monkeypatch):
+    raw = HTML.replace(b'<ul>', b'<p>An inline icon <img src="2401.00001v2/icon.png" alt="icon"/> stays in the sentence.</p>\n<ul>', 1)
+    monkeypatch.setattr(extract, 'fetch', lambda url, **_: (make_visual_pdf(), url))
+    result = extract.html_to_markdown(raw, 'https://arxiv.org/html/2401.00001v2', tmp_path)
+    assert '![icon](https://arxiv.org/html/2401.00001v2/icon.png)' in result.markdown
+    assert '［未能定位原文图表截图］' not in result.markdown
+    assert not any('无编号' in warning for warning in result.warnings)
+
+
+def test_unmatched_figure_keeps_the_html_image(tmp_path, monkeypatch):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((60, 80), 'Figure 1: A different caption.')
+        pdf = doc.tobytes()
+    monkeypatch.setattr(extract, 'fetch', lambda url, **_: (pdf, url))
+    result = extract.html_to_markdown(HTML, 'https://arxiv.org/html/2401.00001v2', tmp_path)
+    assert '![图 1（HTML 原图）](https://arxiv.org/html/2401.00001v2/curve.png)' in result.markdown
+    assert '［未能定位原文图表截图］' not in result.markdown
+    assert any('已保留 arXiv HTML 原图链接' in warning for warning in result.warnings)
+    assert not list(tmp_path.glob('*.png'))
+
+
+def test_unavailable_companion_pdf_keeps_html_images_and_table_text(tmp_path, monkeypatch):
+    def fetch(url, **_):
+        raise PaperError('network is unavailable')
+
+    monkeypatch.setattr(extract, 'fetch', fetch)
+    result = extract.html_to_markdown(HTML, 'https://arxiv.org/html/2401.00001v2', tmp_path)
+    assert '![图 1（HTML 原图）](https://arxiv.org/html/2401.00001v2/curve.png)' in result.markdown
+    assert any('无法读取配套原文 PDF' in warning for warning in result.warnings)
 
 
 def test_local_pdf_screenshots_keep_caption_and_do_not_alter_input(tmp_path):

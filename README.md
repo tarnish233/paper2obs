@@ -22,6 +22,8 @@ uv sync
 uv run paper2obs --help
 ```
 
+已安装的包也可以用 `python -m paper2obs` 调用。
+
 若希望在任意目录直接运行 `paper2obs`，可在本项目执行 `uv tool install .`。Skill 随源码提供，不会由 CLI 自动安装。本项目尚未发布到 PyPI；不要直接从 PyPI 安装同名包。
 
 ## 用 Pi 的当前模型翻译
@@ -85,7 +87,7 @@ uv run paper2obs render .paper2obs/paper --out "$HOME/Notes/Papers" --method "�
 
 ## 第一版范围
 
-- **arXiv**：优先用官方 HTML 提取结构、正文和公式，图表在对应 PDF 的原页上裁剪。HTML 不可用时回退到同一 ID 的 PDF。不执行 TeX，也不访问其他来源的图表地址。
+- **arXiv**：优先用官方 HTML 提取结构、正文和公式，图表在对应 PDF 的原页上裁剪。HTML 不可用时回退到同一 ID 的 PDF。不执行 TeX，也不访问其他来源的图表地址。无法在配套 PDF 中定位的图表保留 arXiv HTML 原图链接并在警告中说明，不生成猜测截图。
 - **PDF**：优先用检测边界框，辅以图注、表注和原页边线定位。并列组图在同一原页合框截图；确认页码但无法可靠裁边时保留原页截图并注明，无法确认时报告未定位。原 PDF 不修改。章节、读序和公式提取仍是尽力而为；扫描件需提前 OCR。分发时注意 PyMuPDF 的 [AGPL／商业许可](https://pymupdf.readthedocs.io/en/latest/about.html#license-and-copyright)。
 - 表格的提取文字可用于理解上下文，成品只显示截图，不翻译格内数据。独立公式、代码和块引用保留一份。结构校验不代表译文语义准确无误。
 - 工作目录不自动写进 Vault。最终只发布 `.md` 和对应的 `.assets/`（有图表时）。`render` 和 `translate` 的 `--method` 指定附件名，并在未传 `--name` 时加到笔记名前。`--name` 始终是完整文件名，冒号不用于推断方法；不传 `--method` 时附件采用完整笔记名。同名笔记或附件不会被覆盖。
@@ -99,6 +101,8 @@ uv run paper2obs render .paper2obs/paper --out "$HOME/Notes/Papers" --method "�
 uv run --locked --python 3.13 --group release python packaging/macos/build.py
 ```
 
-制品和 SHA-256 校验文件写入 `dist/`。构建不会安装 CLI 到用户目录；需要另行运行发布包内的安装脚本。
+制品和 SHA-256 校验文件写入 `dist/`。构建不会安装 CLI 到用户目录；需要另行运行发布包内的安装脚本。不要把 `--out` 指到 `/tmp`：本机在 `/tmp` 下新建的可执行文件会被系统终止。
+
+推送 `v*` 标签会触发 Release 工作流：在 macOS arm64 runner 上构建、校验并创建 GitHub Release；发布成功后自动更新 Homebrew tap。`main` 分支和 PR 会跑 CI（Python 3.10 与 3.13 的 pytest、脚本单测和 ruff）。
 
 开发测试：`uv run pytest`。

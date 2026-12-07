@@ -4,12 +4,18 @@ from dataclasses import dataclass, field
 import ipaddress
 import json
 import os
+import sys
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from . import PaperError
 from .protocol import SYSTEM_PROMPT
+
+RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 4
+MAX_RESPONSE = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,11 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _retry_delay(headers, attempt: int) -> int:
+    retry_after = str((headers or {}).get("Retry-After", ""))
+    return min(60, int(retry_after)) if retry_after.isdigit() else min(60, 2 ** attempt)
+
+
 def complete(settings: ApiSettings, payload: dict, feedback: str = "") -> str:
     system = SYSTEM_PROMPT
     if feedback:
@@ -60,17 +71,25 @@ def complete(settings: ApiSettings, payload: dict, feedback: str = "") -> str:
     if settings.key:
         headers["Authorization"] = f"Bearer {settings.key}"
     request = Request(settings.endpoint, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers)
+    raw = b""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            with build_opener(_NoRedirect()).open(request, timeout=180) as response:
+                raw = response.read(MAX_RESPONSE + 1)
+            break
+        except HTTPError as exc:
+            if attempt == MAX_ATTEMPTS or exc.code not in RETRY_STATUS:
+                raise PaperError(f"LLM API 返回 HTTP {exc.code}；请检查模型、端点、账号和上下文预算。"
+                                 "已保存通过校验的批次。") from exc
+            delay = _retry_delay(exc.headers, attempt)
+            print(f"LLM API 返回 HTTP {exc.code}，{delay} 秒后重试（{attempt}/{MAX_ATTEMPTS - 1}）。", file=sys.stderr)
+            time.sleep(delay)
+        except (URLError, OSError) as exc:
+            raise PaperError(f"LLM API 请求失败：{exc}。可用同一工作目录续跑。") from exc
+    if len(raw) > MAX_RESPONSE:
+        raise PaperError("LLM 响应过大，请减小 --target-chars。")
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=180) as response:
-            maximum = 8 * 1024 * 1024
-            raw = response.read(maximum + 1)
-            if len(raw) > maximum:
-                raise PaperError("LLM 响应过大，请减小 --target-chars。")
-            choice = json.loads(raw)["choices"][0]
-    except HTTPError as exc:
-        raise PaperError(f"LLM API 返回 HTTP {exc.code}；请检查模型、端点、账号和上下文预算。已保存通过校验的批次。") from exc
-    except (URLError, OSError) as exc:
-        raise PaperError(f"LLM API 请求失败：{exc}。可用同一工作目录续跑。") from exc
+        choice = json.loads(raw)["choices"][0]
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise PaperError("LLM 端点未返回兼容的 chat/completions 响应。") from exc
     if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):

@@ -1,6 +1,9 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
+import errno
 import json
+import os
+import stat
 from threading import Thread
 from urllib.parse import unquote
 
@@ -10,7 +13,7 @@ from paper2obs import PaperError
 from paper2obs.cli import main
 from paper2obs.extract import Extraction
 from paper2obs.protocol import batch_payload, mask, status, submit
-from paper2obs.render import render
+from paper2obs.render import preflight, render
 from paper2obs.work import MD, load, prepare
 
 PAPER = '''# A Short Paper
@@ -154,7 +157,42 @@ def test_attachment_names_resolve_in_markdown(work, tmp_path, name, method, stem
     images = [token.attrGet('src') for block in MD.parse(note.read_text(encoding='utf-8'))
               for token in (block.children or []) if token.type == 'image']
     assert [note.parent / unquote(src) for src in images] == [assets / 'curve.svg']
+    assert '%E' not in note.read_text(encoding='utf-8')  # non-ASCII names stay readable in the note
     assert (assets / 'curve.svg').read_bytes() == (work.path / 'assets' / 'curve.svg').read_bytes()
+
+
+def test_preflight_reports_a_predicted_note_without_blocking(work, tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    predicted = out / 'Method-X：A Short Paper.md'
+    predicted.write_text('an older note', encoding='utf-8')
+    assert preflight(work, out, method='Method-X') == [predicted]
+    assert preflight(work, out, name='Another Name') == []
+
+
+def test_preflight_requires_a_name_when_no_title_is_known(tmp_path, monkeypatch):
+    monkeypatch.setattr('paper2obs.work.extract_input', lambda *_: Extraction('## Method\n', 'pdf'))
+    work = prepare(('pdf', str(tmp_path / 'download-8c017cf4.pdf')), tmp_path / 'work')
+    with pytest.raises(PaperError, match='--name'):
+        preflight(work, tmp_path / 'out')
+
+
+def test_published_note_is_readable_and_survives_missing_hard_links(work, tmp_path, monkeypatch):
+    submit(work, json.dumps(chinese_fixture(work)))
+    note, assets = render(work, tmp_path / 'out')
+    assert stat.S_IMODE(os.stat(note).st_mode) == 0o644
+    assert stat.S_IMODE(os.stat(assets).st_mode) == 0o755
+
+    def no_hard_links(*_):
+        raise OSError(errno.ENOTSUP, 'hard links are not supported here')
+
+    monkeypatch.setattr('paper2obs.render.os.link', no_hard_links)
+    other = tmp_path / 'fallback'
+    fallback_note, _ = render(work, other)
+    assert fallback_note.read_text(encoding='utf-8') == note.read_text(encoding='utf-8')
+    with pytest.raises(PaperError, match='不会覆盖'):
+        render(work, other)
+    assert fallback_note.read_text(encoding='utf-8') == note.read_text(encoding='utf-8')
 
 
 @pytest.mark.parametrize('option', ['name', 'method'])
@@ -191,6 +229,16 @@ def test_missing_title_never_uses_source_as_a_title(tmp_path, monkeypatch, kind,
     props = {row.partition(': ')[0]: row.partition(': ')[2] for row in frontmatter.splitlines()}
     assert not {'title', 'title_zh', 'aliases'}.intersection(props)
     assert locator in props['source']
+
+
+@pytest.mark.parametrize('metadata_title', ['Microsoft Word - Draft.docx', 'untitled', 'LaTeX', 'paper.dvi',
+                                           'https://example.com/paper', 'Draft'])
+def test_metadata_titles_that_are_not_paper_titles_are_ignored(tmp_path, monkeypatch, metadata_title):
+    source = '## Method\n\nA paragraph with several English words to translate.'
+    monkeypatch.setattr('paper2obs.work.extract_input', lambda *_: Extraction(source, 'pdf', title=metadata_title))
+    work = prepare(('pdf', str(tmp_path / 'local-paper.pdf')), tmp_path / 'work')
+    assert work.meta['title'] is None
+    assert any('--name' in warning for warning in work.meta['warnings'])
 
 
 def test_legacy_manifest_rechecks_title_without_rewriting_work(tmp_path, monkeypatch):
@@ -369,6 +417,50 @@ def test_render_title_properties(source, zh, title_zh, aliases, tmp_path, monkey
     assert props.get('title_zh') == title_zh
     if '[A*]' in zh:
         assert r'\[A\*\]' in body  # escape for Markdown, not for the alias or title property
+
+
+def test_api_retries_transient_failures_and_stops_on_client_errors(monkeypatch, capsys):
+    from paper2obs.api import ApiSettings, complete
+
+    attempts = []
+    statuses = [429, 503, 200]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            attempts.append(len(attempts) + 1)
+            code = statuses[min(len(attempts), len(statuses)) - 1]
+            if code == 200:
+                body = json.dumps({'choices': [{'message': {'content': 'ok'}, 'finish_reason': 'stop'}]}).encode()
+            else:
+                body = b'{"error": "busy"}'
+            self.send_response(code)
+            self.send_header('Retry-After', '1')
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr('paper2obs.api.time.sleep', lambda *_: None)
+    settings = ApiSettings(f'http://127.0.0.1:{http.server_port}/v1/chat/completions', 'test-double', '')
+    try:
+        assert complete(settings, {'targets': []}) == 'ok'
+        assert len(attempts) == 3
+        assert '重试' in capsys.readouterr().err
+        statuses[:] = [400]
+        with pytest.raises(PaperError, match='HTTP 400'):
+            complete(settings, {'targets': []})
+        assert len(attempts) == 4  # a client error is not retried
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join(timeout=3)
 
 
 def test_cli_bookkeeping(work, tmp_path, capsys):

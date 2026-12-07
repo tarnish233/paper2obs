@@ -18,18 +18,18 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out release tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           path: tooling
       - name: Check out Homebrew tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: tarnish233/homebrew-tap
           ref: main
           path: tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Test updater

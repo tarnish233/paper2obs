@@ -143,9 +143,26 @@ def _pdf_version(url: str, asset_base: str, article) -> str | None:
     return versions.pop() if len(versions) == 1 else aid
 
 
+def _unmatched_visual(node, kind: str, number: str, context: str, url: str, asset_base: str,
+                      warnings: list[str]) -> str:
+    """Keep the arXiv HTML image when the original PDF region cannot be located."""
+    label = ("表" if kind == "table" else "图") + " " + (number or "（无编号）")
+    links = [link for image in node.find_all("img", src=True)
+             if (link := _absolute_link(image["src"], url, asset_base))]
+    if links:
+        warnings.append(f"{label} 未能在配套原文 PDF 中可靠定位，已保留 arXiv HTML 原图链接（非原 PDF 截图）。")
+        result = "\n\n".join(f"![{label}（HTML 原图）]({link})" for link in links)
+    else:
+        warnings.append(f"{label} 未能在配套原文 PDF 中可靠定位，未生成猜测截图。")
+        result = "［未能定位原文图表截图］"
+    if context.strip():
+        result += f"\n\n{TABLE_CONTEXT}{escape(context.strip(), quote=False)}\n-->"
+    return result
+
+
 def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: list[str], insert) -> None:
     items = []
-    for node in article.find_all(["figure", "table", "img"]):
+    for node in article.find_all(["figure", "table"]):
         if node.find_parent(["figure", "table"]):
             continue
         table = node if node.name == "table" else node.find("table")
@@ -184,7 +201,7 @@ def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: li
             wanted = _table_text(table, include_math=False) if table is not None else ""
             key = caption_key(label)
             number = key[1] if key else ""
-            heading = ("表 " if kind == "table" else "图 ") + (number or "（无编号）")
+            heading = ("表" if kind == "table" else "图") + " " + (number or "（无编号）")
             result = ""
             if pdf is not None:
                 try:
@@ -194,17 +211,14 @@ def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: li
                         box = visual_region(page, caption, indexed, wanted)
                         result = save_visual(page, box, assets, serial, kind, number, context)
                         if box is None:
-                            warnings.append(f"{heading}边界无法可靠裁剪，保留原 PDF 第 {page.number + 1} 页截图。")
+                            warnings.append(f"{heading} 边界无法可靠裁剪，保留原 PDF 第 {page.number + 1} 页截图。")
                     elif not key and wanted and (match := match_unnumbered_table(pdf, wanted)):
                         page_no, box = match
                         result = save_visual(pdf[page_no], box, assets, serial, kind, context=context)
                 except (RuntimeError, ValueError, OSError) as exc:
-                    warnings.append(f"{heading}截图失败：{exc}")
+                    warnings.append(f"{heading} 截图失败：{exc}")
             if not result:
-                result = "［未能定位原文图表截图］"
-                warnings.append(f"{heading}未能在配套原文 PDF 中可靠定位，未生成猜测截图。")
-                if context.strip():
-                    result += f"\n\n{TABLE_CONTEXT}{escape(context.strip(), quote=False)}\n-->"
+                result = _unmatched_visual(node, kind, number, context, url, asset_base, warnings)
             if cap is not None:
                 cap.extract()
                 if cap.name == "caption":
@@ -296,6 +310,11 @@ def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
             link["href"] = href
         else:
             link.unwrap()
+
+    # Images left outside figures and tables stay in the note, so they need absolute sources.
+    for image in article.find_all("img", src=True):
+        if src := _absolute_link(image["src"], url, asset_base):
+            image["src"] = src
 
     converter = _PaperMarkdown(heading_style="ATX", bullets="-")
     markdown = converter.convert_soup(article).strip()

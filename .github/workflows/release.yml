@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --frozen --group release
+      - name: Build the standalone archive
+        run: uv run python packaging/macos/build.py --out dist
+      - name: Verify the checksum
+        working-directory: dist
+        run: shasum -a 256 -c paper2obs-*.tar.gz.sha256
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 \
+            --verify-tag --title "paper2obs $GITHUB_REF_NAME" --generate-notes

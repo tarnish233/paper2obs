@@ -1,5 +1,6 @@
 """Render Markdown deterministically; emit no final note until all targets pass checks."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ from .work import Block, HEADING_NUMBER, LIST_PREFIX, MD, Work, backmatter_range
 ASSET_LINK = re.compile(r"(\]\()\./assets/([^/()\s]+)(?=\s|\))")
 _NAME_CHARACTERS = str.maketrans('/\\:<>"|?*#^[]', '／＼：＜＞＂｜？＊＃＾［］')
 _RESERVED_STEM = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", re.I)
+# Keep non-ASCII names readable; encode only what breaks a Markdown destination or round-tripping.
+_LINK_UNSAFE = re.compile(r"[ ()<>#?%\"\\]")
 
 
 def _title_translation(work: Work, values: dict[str, str], *, markdown: bool = False) -> str | None:
@@ -113,14 +116,20 @@ def render_markdown(work: Work, values: dict[str, str], *, include_backmatter: b
     return "".join(parts)
 
 
-def destination(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None,
-                values: dict[str, str] | None = None) -> tuple[Path | None, Path | None]:
+def _check_workspace(work: Work) -> bool:
+    """Refuse legacy or unconverted workspaces; report whether the note will carry attachments."""
     has_assets = ASSET_LINK.search(work.markdown) is not None
     legacy = work.meta.get("visuals") != VISUAL_MODE and (has_assets or "复杂表格见原文" in work.markdown)
     table = any(t.type == "table_open" or (t.type == "html_block" and re.search(r"<table\b", t.content, re.I))
                 for t in MD.parse(work.markdown))
     if legacy or table:
         raise PaperError("工作区仍含旧版图表或未转换的表格，请从原文重新 prepare 到新工作区；旧译文不受影响。")
+    return has_assets
+
+
+def destination(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None,
+                values: dict[str, str] | None = None) -> tuple[Path | None, Path | None]:
+    has_assets = _check_workspace(work)
     out_dir = out_dir.expanduser().resolve()
     method_stem = _note_stem(method, option="--method") if method is not None else None
     stem = _note_stem(name, option="--name") if name is not None else None
@@ -137,6 +146,46 @@ def destination(work: Work, out_dir: Path, *, name: str | None = None, method: s
     return note, attachments
 
 
+def preflight(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None) -> list[Path]:
+    """Check what is already known before paid translation; return predicted note conflicts.
+
+    The final note name depends on the translated title, so a conflict predicted from the
+    untranslated title is reported to the caller instead of raised; render still refuses to
+    overwrite anything.
+    """
+    has_assets = _check_workspace(work)
+    out_dir = out_dir.expanduser().resolve()
+    method_stem = _note_stem(method, option="--method") if method is not None else None
+    if method_stem and has_assets:
+        attachments = out_dir / f"{method_stem}.assets"
+        if attachments.exists() or attachments.is_symlink():
+            raise PaperError(f"输出已存在，不会覆盖笔记或附件：{attachments}")
+    if name is not None:
+        note = out_dir / f"{_note_stem(name, option='--name')}.md"
+        if note.exists() or note.is_symlink():
+            raise PaperError(f"输出已存在，不会覆盖笔记或附件：{note}")
+        return []
+    if not work.meta["title"]:
+        raise PaperError("未识别到可用的论文题名，请用 --name 指定完整笔记名称。")
+    title = work.meta["title"]
+    predicted = out_dir / f"{_note_stem(f'{method_stem}：{title}' if method_stem else title)}.md"
+    return [predicted] if predicted.exists() or predicted.is_symlink() else []
+
+
+def _publish(temp: Path, note: Path, markdown: str) -> None:
+    """Publish without a race that could overwrite an existing note."""
+    try:
+        os.link(temp, note)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}:
+            raise
+        # Some network and cloud mounts reject hard links; exclusive create keeps the same guarantee.
+        with open(note, "x", encoding="utf-8") as f:
+            f.write(markdown)
+
+
 def render(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None,
            include_backmatter: bool = False) -> tuple[Path, Path | None]:
     report = status(work)
@@ -145,11 +194,12 @@ def render(work: Work, out_dir: Path, *, name: str | None = None, method: str | 
         detail = "；".join(report.errors[:4])
         raise PaperError(f"质检未通过，不写入 Vault。缺译 {len(report.missing)} 块（{missing}）。{detail}")
     note, attachments = destination(work, out_dir, name=name, method=method, values=report.values)
-    assert note is not None and attachments is not None
+    if note is None or attachments is None:
+        raise PaperError("无法确定输出路径，请用 --name 指定完整笔记名称。")
     markdown = render_markdown(work, report.values, include_backmatter=include_backmatter)
     assets = work.path / "assets"
     files = sorted({assets / m[2] for m in ASSET_LINK.finditer(markdown)})
-    folder = quote(attachments.name, safe="")
+    folder = _LINK_UNSAFE.sub(lambda match: quote(match[0], safe=""), attachments.name)
     markdown = ASSET_LINK.sub(rf"\g<1>./{folder}/\g<2>", markdown)
     for file in files:
         if not file.is_file() or file.is_symlink():
@@ -161,15 +211,18 @@ def render(work: Work, out_dir: Path, *, name: str | None = None, method: str | 
         with NamedTemporaryFile("w", encoding="utf-8", dir=note.parent, delete=False) as f:
             temp = Path(f.name)
             f.write(markdown)
+        os.chmod(temp, 0o644)
         if files:
             attachments.mkdir()
             copied = True
             for file in files:
                 shutil.copy2(file, attachments / file.name)
-        os.link(temp, note)  # publish without a race that could overwrite an existing note
+        _publish(temp, note, markdown)
     except OSError as exc:
         if copied:
             shutil.rmtree(attachments)
+        if isinstance(exc, FileExistsError):
+            raise PaperError(f"输出已存在，不会覆盖笔记：{note}") from exc
         raise PaperError(f"无法发布笔记：{exc}") from exc
     finally:
         if temp is not None:

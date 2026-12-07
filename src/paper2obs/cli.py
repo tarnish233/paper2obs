@@ -11,7 +11,7 @@ from . import PaperError
 from .api import ApiSettings, complete
 from .extract import slug_for, source_locator
 from .protocol import batch_payload, status, submit
-from .render import destination, render
+from .render import preflight, render
 from .work import READ_CHARS, TARGET_CHARS, load, plan_batches, prepare, reading_context, select_blocks
 
 
@@ -118,7 +118,8 @@ def _run(args):
         return 0
     if command == "translate":
         work = _workspace(args.input, args.work, resume=True)
-        destination(work, args.out, name=args.name, method=args.method)  # preflight before paid requests
+        for path in preflight(work, args.out, name=args.name, method=args.method):
+            print(f"提示：按未翻译题名预测的笔记已存在；翻译后若同名，render 会拒绝写入：{path}", file=sys.stderr)
         groups = _pending(work, args)
         if groups:
             config = ApiSettings.from_env(args.model)
