@@ -1,6 +1,8 @@
 """paper2obs executable and machine-readable workflow commands."""
 
 import argparse
+from importlib.metadata import version
+from importlib.resources import files
 import json
 from pathlib import Path
 import sys
@@ -17,13 +19,20 @@ def _json_option(parser):
     parser.add_argument("--json", action="store_true", help="仅在标准输出写 JSON；日志走 stderr")
 
 
+def _render_options(parser):
+    parser.add_argument("--name", help="完整的成品文件名（不含目录；省略时使用论文题名）")
+    parser.add_argument("--method", help="原文中的方法名或简称；用于附件目录，并在未指定 --name 时为笔记加前缀")
+    parser.add_argument("--include-backmatter", action="store_true", help="成品中附带参考文献和致谢（默认省略独立章节）")
+
+
 def _budgets(parser):
     parser.add_argument("--read-chars", type=int, default=READ_CHARS, help="只读原文字数预算（默认 %(default)s）")
     parser.add_argument("--target-chars", type=int, default=TARGET_CHARS, help="每批翻译目标的软字数预算（默认 %(default)s）")
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="paper2obs", description="把 arXiv 论文或本地 PDF 转成 Obsidian 逐段中英对照笔记。")
+    p = argparse.ArgumentParser(prog="paper2obs", description="把 arXiv 论文或本地 PDF 转成 Obsidian 逐段左英右中的双语笔记。")
+    p.add_argument("--version", action="version", version=f"%(prog)s {version('paper2obs')}")
     s = p.add_subparsers(dest="command", required=True)
     command = s.add_parser("prepare", help="提取论文原文，创建翻译工作目录")
     command.add_argument("input", help="arXiv ID／链接或本地 PDF")
@@ -50,14 +59,17 @@ def parser():
     command = s.add_parser("render", help="校验通过后，把笔记和附件写到目标目录")
     command.add_argument("work", type=Path)
     command.add_argument("--out", type=Path, required=True, help="输出目录，例如 Obsidian Vault 的 Papers 子目录")
+    _render_options(command)
     _json_option(command)
     command = s.add_parser("translate", help="使用 OpenAI 兼容 API 一键翻译，支持续跑")
     command.add_argument("input", help="arXiv ID／链接或本地 PDF")
     command.add_argument("--work", type=Path, help="工作目录（默认 .paper2obs/<slug>）")
     command.add_argument("--out", type=Path, required=True, help="输出目录")
     command.add_argument("--model", help="LLM 模型，默认读取 PAPER2OBS_MODEL")
+    _render_options(command)
     _budgets(command)
     _json_option(command)
+    s.add_parser("css", help="输出 Obsidian 左右对照的 CSS 片段，不修改 Vault").set_defaults(json=False)
     return p
 
 
@@ -85,7 +97,7 @@ def _pending(work, args):
 
 
 def _render(work, args):
-    note, assets = render(work, args.out)
+    note, assets = render(work, args.out, name=args.name, method=args.method, include_backmatter=args.include_backmatter)
     warnings = work.meta["warnings"]
     _emit({"note": str(note), "assets": str(assets) if assets else None, "warnings": warnings}, args.json,
           f"笔记：{note}" + (f"\n附件：{assets}" if assets else "") + "".join(f"\n提示：{w}" for w in warnings))
@@ -93,16 +105,20 @@ def _render(work, args):
 
 def _run(args):
     command = args.command
+    if command == "css":
+        sys.stdout.write(files("paper2obs").joinpath("paper2obs-columns.css").read_text(encoding="utf-8"))
+        return 0
     if command == "prepare":
         work = _workspace(args.input, args.work)
         data = {"work": str(work.path), "source_md": str(work.path / "source.md"), "source": work.meta["source"],
                 "title": work.meta["title"], "blocks": len(work.blocks), "warnings": work.meta["warnings"]}
-        _emit(data, args.json, f"已提取 {data['title']}，{data['blocks']} 个可翻译块：{work.path}"
+        title = data["title"] or "论文（未识别题名）"
+        _emit(data, args.json, f"已提取 {title}，{data['blocks']} 个可翻译块：{work.path}"
               + "".join(f"\n提示：{warning}" for warning in data["warnings"]))
         return 0
     if command == "translate":
         work = _workspace(args.input, args.work, resume=True)
-        destination(work, args.out)  # don't make paid requests if the destination would collide
+        destination(work, args.out, name=args.name, method=args.method)  # preflight before paid requests
         groups = _pending(work, args)
         if groups:
             config = ApiSettings.from_env(args.model)

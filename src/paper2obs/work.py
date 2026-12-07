@@ -7,12 +7,14 @@ import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+import unicodedata
 
 from markdown_it import MarkdownIt
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 
 from . import PaperError
-from .extract import extract_input, slug_for
+from .extract import arxiv_id, extract_input, slug_for
+from .visuals import PDF_REFERENCES_END, VISUAL_MODE
 
 READ_CHARS = 90_000
 TARGET_CHARS = 6_000
@@ -20,6 +22,9 @@ MD = MarkdownIt("commonmark").enable("table").use(dollarmath_plugin)
 LIST_PREFIX = re.compile(r"^( *)(?:[-+*]|\d+[.)]) +")
 HEADING_NUMBER = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s+")
 CAPTION = re.compile(r"^(?:figure|fig\.?|table|algorithm)\s+[A-Z]?\d", re.I)
+REFERENCES = re.compile(r"(?:references|bibliography|literature cited|参考文献)\s*[:：]?", re.I)
+ACKNOWLEDGEMENTS = re.compile(r"(?:acknowledg(?:e)?ments?|致谢)\s*[:：]?", re.I)
+APPENDIX = re.compile(r"(?:appendix|appendices)\b|附录", re.I)
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,8 @@ def parse_blocks(markdown: str, pages=()) -> list[Block]:
     quote_depth = 0
     refs_level = 0
     for i, token in enumerate(tokens):
+        if token.type == "html_block" and token.content.strip() == PDF_REFERENCES_END:
+            refs_level = 0
         if token.type == "blockquote_open":
             quote_depth += 1
         if token.type == "blockquote_close":
@@ -97,7 +104,7 @@ def parse_blocks(markdown: str, pages=()) -> list[Block]:
                 continue
             if refs_level and level <= refs_level:
                 refs_level = 0
-            is_refs = re.fullmatch(r"(?:references|bibliography|literature cited|参考文献)\s*:?", HEADING_NUMBER.sub("", plain), re.I)
+            is_refs = REFERENCES.fullmatch(HEADING_NUMBER.sub("", plain))
             if is_refs:
                 refs_level = level
             elif refs_level:
@@ -117,12 +124,46 @@ def parse_blocks(markdown: str, pages=()) -> list[Block]:
     return blocks
 
 
-def _title(markdown: str, fallback: str) -> str:
+def backmatter_ranges(work: Work) -> list[tuple[int, int]]:
+    """Find ranges of clearly headed references and acknowledgements in the original."""
+    tokens = MD.parse(work.markdown)
+    headings = [(token.map[0], int(token.tag[-1]), HEADING_NUMBER.sub("", _plain(tokens[i + 1]).strip()))
+                for i, token in enumerate(tokens) if token.type == "heading_open" and token.level == 0 and token.map]
+    breaks = [t.map[0] for t in tokens if t.type == "html_block" and t.map
+              and t.content.strip() == PDF_REFERENCES_END]
+    ranges = []
+    end = 0
+    for i, (start, level, name) in enumerate(headings):
+        if start < end or not (REFERENCES.fullmatch(name) or ACKNOWLEDGEMENTS.fullmatch(name)):
+            continue
+        # Keep a separately labelled appendix even when its source level is inconsistent.
+        end = next((line for line, depth, label in headings[i + 1:] if depth <= level or APPENDIX.match(label)),
+                   len(work.lines))
+        if REFERENCES.fullmatch(name):
+            end = next((b for b in breaks if start < b < end), end)
+        ranges.append((start, end))
+    return ranges
+
+
+def clean_title(value: str | None) -> str | None:
+    if not isinstance(value, str) or not (title := " ".join(value.split())):
+        return None
+    try:
+        is_id = arxiv_id(unicodedata.normalize("NFKC", title)) is not None
+    except ValueError:
+        is_id = False  # A title can contain punctuation that is invalid in a URL.
+    return None if is_id else title
+
+
+def _title_info(markdown: str, blocks: list[Block], metadata_title: str | None = None) -> tuple[str | None, str | None]:
     tokens = MD.parse(markdown)
     for i, token in enumerate(tokens):
-        if token.type == "heading_open" and token.tag == "h1" and tokens[i + 1].type == "inline":
-            return _plain(tokens[i + 1]).strip() or fallback
-    return fallback
+        if token.type == "heading_open" and token.tag == "h1" and token.level == 0 and token.map:
+            if title := clean_title(_plain(tokens[i + 1])):
+                title_block = next((b.id for b in blocks if b.level == 1 and b.start == token.map[0]), None)
+                return title, title_block
+            break
+    return clean_title(metadata_title), None
 
 
 def _digest(text: str) -> str:
@@ -141,13 +182,15 @@ def prepare(source: tuple[str, str], path: Path) -> Work:
         blocks = parse_blocks(markdown, extracted.page_ranges)
         if not blocks:
             raise PaperError("未识别出可翻译的英文块，请检查 PDF 的文本层或原文语言。")
-        slug = slug_for(source)
+        title, title_block = _title_info(markdown, blocks, extracted.title)
         meta = {
             "schema": 1,
             "source": {"kind": source[0], "locator": source[1], "extraction": extracted.kind},
-            "slug": slug,
-            "title": _title(markdown, Path(source[1]).stem if source[0] == "pdf" else source[1]),
+            "slug": slug_for(source),
+            "title": title,
+            "title_block": title_block,
             "source_sha256": _digest(markdown),
+            "visuals": VISUAL_MODE,
             "page_ranges": extracted.page_ranges,
             "warnings": extracted.warnings,
             "blocks": [asdict(b) for b in blocks],
@@ -167,7 +210,11 @@ def load(path: Path) -> Work:
         markdown = (path / "source.md").read_text(encoding="utf-8")
         if meta["schema"] != 1 or meta["source_sha256"] != _digest(markdown):
             raise PaperError("工作目录的原文或格式已变更，不能安全回填；请重新 prepare。")
-        return Work(path, meta, markdown, [Block(**b) for b in meta["blocks"]])
+        blocks = [Block(**b) for b in meta["blocks"]]
+        if "title_block" not in meta:
+            # Old manifests may have substituted the source filename or ID for a missing title.
+            meta["title"], meta["title_block"] = _title_info(markdown, blocks)
+        return Work(path, meta, markdown, blocks)
     except (OSError, TypeError, KeyError, ValueError) as exc:
         raise PaperError(f"无法读取工作目录 {path}：{exc}") from exc
 
@@ -248,7 +295,7 @@ def reading_context(work: Work, targets: list[Block], budget: int) -> dict:
 def global_context(work: Work, scope: str) -> dict:
     note = work.path / "context.md"
     glossary = work.path / "glossary.md"
-    result = {"title": work.meta["title"]}
+    result = {"title": work.meta["title"]} if work.meta["title"] else {}
     if glossary.is_file():
         result["glossary"] = glossary.read_text(encoding="utf-8")
     if note.is_file():

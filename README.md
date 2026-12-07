@@ -1,10 +1,12 @@
 # paper2obs
 
-把 **arXiv 论文或本地 PDF** 保存成 Obsidian 的逐段中英对照笔记。借鉴沉浸式翻译的阅读方式：标题同行、正文先英后中、列表同一项里放两种语言。**模型读整篇或连续章节，只返回当前翻译目标的 ID 和中文；CLI 用原文拼装 Markdown。**
+把 **arXiv 论文或本地 PDF** 保存成 Obsidian **逐段左英右中**的双语笔记。模型读整篇或连续章节，只返回当前翻译目标的 ID 和中文；CLI 用原文拼装 Markdown。
 
 ## 安装
 
-需要 Python 3.10+ 和 [uv](https://docs.astral.sh/uv/)。在本仓库中：
+**macOS Apple Silicon 发布包**不需要预装 Python 或 `uv`。解压后可以直接运行 `./app/paper2obs --version`，或执行 `./install.sh` 安装到用户目录。包内附 Skill 和 CSS，见[发布包安装说明](packaging/macos/README.md)。
+
+**源码运行**需要 Python 3.10+ 和 [uv](https://docs.astral.sh/uv/)。在本仓库中：
 
 ```bash
 uv sync
@@ -22,6 +24,10 @@ uv run paper2obs --help
 ```
 
 Skill 调用 CLI 提取、检查和渲染，翻译由当前会话的模型完成，不需要再配置翻译 API。若你希望把 Skill 拷贝到其他项目，需同时保证 `paper2obs` 命令已安装，或可通过 `uv run --project <本仓库路径> paper2obs` 调用。内容仍会交给当前会话的模型；私有 PDF 请确认该模型可接收其正文。
+
+Skill 通过 `--method` 传入原文明确的方法名或简称。例如 `--method Transformer` 生成 `Transformer：注意力即你所需.md` 和 `Transformer.assets/`。没有明确方法名时，笔记和附件都用论文题名。arXiv ID 仍用于标识来源和默认工作目录。
+
+确认 Vault 后，Skill 可在翻译前按来源、版本和笔记类型查重。指定了输出目录就用该目录；只给 Vault 时优先沿用已有细分类，路径有歧义会询问。可用 Obsidian CLI 查找和读回，不可用就走文件系统；发布仍由 `paper2obs render` 完成。独立 CLI 不扫描 Vault，仍需显式 `--out`。
 
 ## 在终端独立运行
 
@@ -49,39 +55,41 @@ uv run paper2obs batch .paper2obs/paper > batch.json
 uv run paper2obs submit .paper2obs/paper response.jsonl
 # 完成一批后再取下一批；拒绝缺占位符、ID 重复等问题
 uv run paper2obs check .paper2obs/paper
-uv run paper2obs render .paper2obs/paper --out "$HOME/Notes/Papers"
+uv run paper2obs render .paper2obs/paper --out "$HOME/Notes/Papers" --method "方法名"
 ```
 
 - `batch` 提供 `read_context`（适合一起理解的大段原文）和 `targets`（本次需译的块）。默认 `--read-chars 90000`；全文放不下就按章节，超长章节才取连续的块窗口。`--target-chars 6000` 增减一次要译的目标，**不会机械地把读取范围也切小**。两项均为字数预算，非模型 token 保证。
 - `batch --targets-only` 只返回应读行范围，便于 Agent 直接读取 `source.md`；`batch --ids b00003 b00004` 可带完整上下文定向返修。
 - 结果每行 `{"id":"b00003","zh":"优化目标函数 ⟦K1⟧。"}`；也接受 JSON 数组或 `{"translations":[...]}`。对应 `protected` 中的占位符必须各出现一次，提交时可用 `--expect <ID>...` 检查这批是否缺段。
 - 工作目录有 `source.md`、`manifest.json`、`translations.jsonl` 和暂存图。可加 `glossary.md`（统一用词）或 `context.md`（全文提要／定义），它们会随批次提供给模型。只有 `check` 通过才生成最终笔记。`render` 不覆盖同名文件或附件目录。
+- 成品默认省略可识别的独立参考文献和致谢小节，保留正文中的引用编号、已有链接和附录。原文与翻译工作区不裁剪；要附带这两节，在 `render` 或 `translate` 中加 `--include-backmatter`。
 
-输出大致如下（无须另装 Obsidian 插件）：
+## 在 Obsidian 阅读
 
-```markdown
-## 3 Method · 方法
+在「设置 → 外观 → CSS 代码片段」打开片段目录，放入并启用 [`paper2obs-columns.css`](src/paper2obs/paper2obs-columns.css)（也可用 `paper2obs css` 导出），然后在**阅读视图**查看。无需插件；CLI 不修改 Vault 设置。
 
-We optimize the loss $L$ using Adam.
+标题、正文、列表和图表说明左英右中，窄窗口也保持双栏。图、组图和表格都用原 PDF 截图，占整行，不重建 Markdown/HTML 表格；图表说明仍为双语文字，独立公式仍用公式。笔记用去重后的中英文标题做 `aliases`，以 `note_type: paper-translation` 区分双语译本和解读笔记。截图版工作区可直接 `render` 到新位置；旧版图表工作区须从原文重新 `prepare`，不覆盖原工作区。
 
-我们使用 Adam 优化损失函数 $L$。
+## 许可
 
-- The encoder has six layers.
-
-  编码器有六层。
-
-![Model architecture](./paper.assets/figure-001.png)
-
-Figure 1: Model architecture.
-
-图 1：模型架构。
-```
+本项目以 [AGPL-3.0-only](LICENSE) 发布。随包 PDF 引擎 PyMuPDF/MuPDF 也按 AGPL 使用；第三方组件、许可证和对应源码见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。若不能接受 AGPL 的网络服务义务，可向 Artifex 购买 PyMuPDF/MuPDF 商业许可，并相应调整本项目的使用方式。
 
 ## 第一版范围
 
-- **arXiv**：优先官方 HTML，保留文档结构、可提取的 TeX 公式和图；没有可用 HTML 则下载同一 ID 对应的 PDF。不执行 TeX，不扫描其他站点。复杂 HTML 表格可能退为原文链接。
-- **PDF**：提取本地文本、页位置及能识别的图表；章节识别和双栏阅读顺序是尽力而为，公式不保证转成 LaTeX。没有文本层的扫描件需提前做 OCR。PDF 提取依赖 PyMuPDF，分发时注意其 [AGPL／商业许可](https://pymupdf.readthedocs.io/en/latest/about.html#license-and-copyright)。
-- 图、可识别的独立公式、表格、代码、块引用和参考文献保留一份；表格单元格和块引用第一版不翻译。翻译校验检查结构和受保护内容，不代表语义准确无误。
-- 工作目录不自动写进 Vault。最终只发布 `.md` 和存在时的同名 `.assets/`，图片可离线打开。
+- **arXiv**：优先用官方 HTML 提取结构、正文和公式，图表在对应 PDF 的原页上裁剪。HTML 不可用时回退到同一 ID 的 PDF。不执行 TeX，也不访问其他来源的图表地址。
+- **PDF**：优先用检测边界框，辅以图注、表注和原页边线定位。并列组图在同一原页合框截图；确认页码但无法可靠裁边时保留原页截图并注明，无法确认时报告未定位。原 PDF 不修改。章节、读序和公式提取仍是尽力而为；扫描件需提前 OCR。分发时注意 PyMuPDF 的 [AGPL／商业许可](https://pymupdf.readthedocs.io/en/latest/about.html#license-and-copyright)。
+- 表格的提取文字可用于理解上下文，成品只显示截图，不翻译格内数据。独立公式、代码和块引用保留一份。结构校验不代表译文语义准确无误。
+- 工作目录不自动写进 Vault。最终只发布 `.md` 和对应的 `.assets/`（有图表时）。`render` 和 `translate` 的 `--method` 指定附件名，并在未传 `--name` 时加到笔记名前。`--name` 始终是完整文件名，冒号不用于推断方法；不传 `--method` 时附件采用完整笔记名。同名笔记或附件不会被覆盖。
+- 默认优先使用译出的题名，其次用提取到的原题名，不额外调用模型。标题未识别时需要 `--name`；笔记属性不会把 arXiv ID 或原 PDF 文件名当成题名或别名。
+
+## 构建发布包
+
+在 macOS arm64 上执行（构建使用 Python 3.13）：
+
+```bash
+uv run --locked --python 3.13 --group release python packaging/macos/build.py
+```
+
+制品和 SHA-256 校验文件写入 `dist/`。构建不会安装 CLI 到用户目录；需要另行运行发布包内的安装脚本。
 
 开发测试：`uv run pytest`。

@@ -1,7 +1,8 @@
 """Extract source Markdown and local figures; never ask a model to parse a PDF."""
 
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass, field
+from html import escape
 from inspect import signature
 from pathlib import Path
 import re
@@ -11,16 +12,19 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup, Comment, NavigableString
 from markdownify import MarkdownConverter
 
 from . import PaperError
+from .visuals import (PDF_REFERENCES_END, TABLE_CONTEXT, caption_key, match_caption, match_unnumbered_table,
+                      page_captions, prepare_local_visuals, save_visual, visual_region)
 
 ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z][a-z.\-]*/\d{7})(?:v[1-9]\d*)?", re.I)
 ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org", "static.arxiv.org"}
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif"}
 PDF_SECTION = re.compile(r"^\*\*(\d+(?:\.\d+)*\.?)\*\*\s+\*\*([^*]+)\*\*$")
 PDF_NAMED_SECTION = re.compile(r"^\*\*(Abstract|References|Bibliography|Acknowledg(?:e)?ments)\*\*$", re.I)
+PDF_REFERENCES_HEADING = re.compile(r"^#{1,6}[ \t]+(?:\*\*)?(?:references|bibliography|literature cited|参考文献)"
+                                    r"[ \t]*[:：]?(?:\*\*)?[ \t]*$", re.I | re.M)
 
 
 @dataclass
@@ -29,6 +33,7 @@ class Extraction:
     kind: str
     page_ranges: list[tuple[int, int, int]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    title: str | None = None
 
 
 def arxiv_id(value: str) -> str | None:
@@ -95,7 +100,6 @@ class _PaperMarkdown(MarkdownConverter):
     def convert_figcaption(self, el, text, parent_tags):
         return f"\n\n{text.strip()}\n\n" if text.strip() else ""
 
-
 def _latex(math) -> str:
     annotation = math.select_one('annotation[encoding="application/x-tex" i]')
     tex = (annotation.get_text() if annotation else math.get("alttext", "")).strip()
@@ -103,6 +107,113 @@ def _latex(math) -> str:
         if len(tex) >= len(start) + len(end) and tex.startswith(start) and tex.endswith(end):
             return tex[len(start):-len(end)].strip()
     return tex
+
+
+def _absolute_link(href: str, url: str, asset_base: str) -> str | None:
+    try:
+        target = urljoin(url if href.startswith("#") else asset_base, href)
+        if urlsplit(target).scheme in {"https", "http", "mailto"}:
+            return target.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    except ValueError:
+        pass
+    return None
+
+
+def _table_text(table, *, include_math=True) -> str:
+    return "\n".join(" | ".join(" ".join(str(s).strip() for s in cell.find_all(string=True)
+                                        if not isinstance(s, Comment) and not s.find_parent(
+                                            ["annotation", "annotation-xml"] + ([] if include_math else ["math"])))
+                               for cell in row.find_all(["td", "th"], recursive=False))
+                     for row in table.find_all("tr") if row.find_parent("table") is table)
+
+
+def _pdf_version(url: str, asset_base: str, article) -> str | None:
+    aid = arxiv_id(url)
+    if not aid or re.search(r"v[1-9]\d*$", aid):
+        return aid
+    version = re.compile(rf"(?:^|/)({re.escape(aid)}v[1-9]\d*)(?=/|$)")
+    versions = set()
+    for image in article.find_all("img", src=True):
+        try:
+            link = urljoin(asset_base, image["src"])
+            if _trusted_url(link) and (match := version.search(urlsplit(link).path)):
+                versions.add(match[1])
+        except ValueError:
+            continue
+    return versions.pop() if len(versions) == 1 else aid
+
+
+def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: list[str], insert) -> None:
+    items = []
+    for node in article.find_all(["figure", "table", "img"]):
+        if node.find_parent(["figure", "table"]):
+            continue
+        table = node if node.name == "table" else node.find("table")
+        cap = node.find(["figcaption", "caption"], recursive=False)
+        if cap is None and table is not None and table is not node:
+            cap = table.find("caption", recursive=False)
+        label = cap.get_text(" ", strip=True) if cap else ""
+        key = caption_key(label)
+        is_table = key[0] == "table" if key else table is not None
+        if node.name == "table" and not node.get_text(strip=True) and not node.find(["math", "img"]):
+            node.decompose()
+            continue
+        items.append((node, cap, label, table if is_table else None, "table" if is_table else "figure"))
+    if not items:
+        return
+
+    import pymupdf
+
+    with ExitStack() as stack, redirect_stdout(sys.stderr):
+        pdf = None
+        indexed = []
+        if aid := _pdf_version(url, asset_base, article):
+            try:
+                raw, _ = fetch(f"https://arxiv.org/pdf/{aid}")
+                if not raw.startswith(b"%PDF-"):
+                    raise PaperError("配套链接未返回 PDF")
+                pdf = stack.enter_context(pymupdf.open(stream=raw, filetype="pdf"))
+                if pdf.needs_pass:
+                    raise PaperError("配套 PDF 需要密码")
+                indexed = [c for page in pdf for c in page_captions(page)]
+            except (PaperError, RuntimeError, ValueError, OSError) as exc:
+                pdf = None
+                warnings.append(f"无法读取配套原文 PDF：{exc}")
+        for serial, (node, cap, label, table, kind) in enumerate(items, 1):
+            context = _table_text(table) if table is not None else ""
+            wanted = _table_text(table, include_math=False) if table is not None else ""
+            key = caption_key(label)
+            number = key[1] if key else ""
+            heading = ("表 " if kind == "table" else "图 ") + (number or "（无编号）")
+            result = ""
+            if pdf is not None:
+                try:
+                    caption = match_caption(pdf, indexed, label)
+                    if caption is not None:
+                        page = pdf[caption.page]
+                        box = visual_region(page, caption, indexed, wanted)
+                        result = save_visual(page, box, assets, serial, kind, number, context)
+                        if box is None:
+                            warnings.append(f"{heading}边界无法可靠裁剪，保留原 PDF 第 {page.number + 1} 页截图。")
+                    elif not key and wanted and (match := match_unnumbered_table(pdf, wanted)):
+                        page_no, box = match
+                        result = save_visual(pdf[page_no], box, assets, serial, kind, context=context)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    warnings.append(f"{heading}截图失败：{exc}")
+            if not result:
+                result = "［未能定位原文图表截图］"
+                warnings.append(f"{heading}未能在配套原文 PDF 中可靠定位，未生成猜测截图。")
+                if context.strip():
+                    result += f"\n\n{TABLE_CONTEXT}{escape(context.strip(), quote=False)}\n-->"
+            if cap is not None:
+                cap.extract()
+                if cap.name == "caption":
+                    cap.name = "p"
+                if kind == "table":
+                    node.insert_before(cap)
+                else:
+                    node.insert_after(cap)
+            insert(node, f"\n\n{result}\n\n")
 
 
 def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
@@ -125,30 +236,17 @@ def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
 
     # Let the HTML converter handle prose and structure, but not interpret TeX.
     inserts: dict[str, str] = {}
-    existing_text = article.get_text()
+    existing_html = str(article)
 
     def insert(node, text):
         key = f"PAPER2OBSMATH{len(inserts):06d}END"
-        while key in existing_text:
+        while key in existing_html:
             key += "X"
         inserts[key] = text
         node.replace_with(NavigableString(key))
 
-    # LaTeXML sometimes emits code/listings as spans instead of <pre>.
-    for listing in article.select(".ltx_listing"):
-        if listing.parent is None:
-            continue
-        rows = listing.select(".ltx_listingline")
-        if not rows:
-            continue
-        code = "\n".join(row.get_text().rstrip("\n") for row in rows).replace("\xa0", " ")
-        fence = "`" * max(3, max(map(len, re.findall(r"`+", code)), default=0) + 1)
-        language = next((c.removeprefix("ltx_lst_language_") for c in listing.get("class", [])
-                         if re.fullmatch(r"ltx_lst_language_[a-zA-Z0-9_+-]+", c)), "")
-        insert(listing, f"\n\n{fence}{language}\n{code}\n{fence}\n\n")
-
     for equation in article.select("table.ltx_equation, table.ltx_equationgroup"):
-        if equation.parent is None:
+        if equation.parent is None or equation.find_parent("table"):
             continue
         formulas = equation.find_all("math")
         parts = []
@@ -166,6 +264,19 @@ def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
         if parts and len(parts) == len(formulas):
             insert(equation, "\n\n" + "\n\n".join(parts) + "\n\n")
 
+    _html_visuals(article, url, asset_base, assets, warnings, insert)
+
+    # LaTeXML sometimes emits code/listings as spans instead of <pre>.
+    for listing in article.select(".ltx_listing"):
+        rows = listing.select(".ltx_listingline")
+        if not rows:
+            continue
+        code = "\n".join(row.get_text().rstrip("\n") for row in rows).replace("\xa0", " ")
+        fence = "`" * max(3, max(map(len, re.findall(r"`+", code)), default=0) + 1)
+        language = next((c.removeprefix("ltx_lst_language_") for c in listing.get("class", [])
+                         if re.fullmatch(r"ltx_lst_language_[a-zA-Z0-9_+-]+", c)), "")
+        insert(listing, f"\n\n{fence}{language}\n{code}\n{fence}\n\n")
+
     for math in article.find_all("math"):
         tex = _latex(math)
         if not tex:
@@ -180,66 +291,22 @@ def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
                 tex = re.sub(r"(?<!\\)\|", r"\|", tex)
             insert(math, f"${tex}$")
 
-    # A Markdown table cannot represent row/column spans reliably.
-    for table in article.find_all("table"):
-        if table.parent is None:
-            continue
-        if not table.get_text(strip=True) and not table.find("img"):
-            table.decompose()
-            continue
-        has_spans = any(c.get("colspan", "1") != "1" or c.get("rowspan", "1") != "1"
-                        for c in table.find_all(["td", "th"]))
-        if has_spans or table.find("table"):
-            if caption := table.find("caption", recursive=False):
-                caption.name = "p"
-                table.insert_before(caption.extract())
-            anchor = table.get("id") or (table.parent or {}).get("id")
-            p = soup.new_tag("p")
-            a = soup.new_tag("a", href=url + (f"#{anchor}" if anchor else ""))
-            a.string = "复杂表格见原文"
-            p.append(a)
-            table.replace_with(p)
-            warnings.append("合并单元格或嵌套表格无法可靠转为 Markdown，已保留原文链接。")
-        elif caption := table.find("caption", recursive=False):
-            caption.name = "p"
-            table.insert_before(caption.extract())
-
     for link in article.find_all("a", href=True):
-        href = urljoin(url if link["href"].startswith("#") else asset_base, link["href"])
-        if urlsplit(href).scheme in {"https", "http", "mailto"}:
-            link["href"] = href.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+        if href := _absolute_link(link["href"], url, asset_base):
+            link["href"] = href
         else:
             link.unwrap()
 
-    downloaded: dict[str, str | None] = {}
-    for image in article.find_all("img"):
-        remote = urljoin(asset_base, image.get("src", ""))
-        ext = Path(unquote(urlsplit(remote).path)).suffix.lower()
-        if ext in IMAGE_EXTS and remote not in downloaded and _trusted_url(remote):
-            try:
-                data, _ = fetch(remote, limit=20 * 1024 * 1024)
-                if data.lstrip().lower().startswith((b"<!doctype html", b"<html")):
-                    raise PaperError("图片地址返回 HTML")
-                name = f"figure-{len(downloaded) + 1:03d}{ext}"
-                (assets / name).write_bytes(data)
-                downloaded[remote] = f"./assets/{name}"
-            except PaperError:
-                downloaded[remote] = None
-        if local := downloaded.get(remote):
-            image["src"] = local
-            image["alt"] = f"Figure {Path(local).stem.rsplit('-', 1)[-1]}"
-        else:
-            image.replace_with(NavigableString(" [图片见原文] "))
-            warnings.append("部分图片未能保存为本地附件，已标明见原文。")
-
-    converter = _PaperMarkdown(heading_style="ATX", bullets="-", table_infer_header=True,
-                               keep_inline_images_in=["p", "a", "td", "th", "figcaption"])
+    converter = _PaperMarkdown(heading_style="ATX", bullets="-")
     markdown = converter.convert_soup(article).strip()
-    for key, value in inserts.items():
-        markdown = markdown.replace(key, value)
+    if inserts:
+        placeholders = re.compile("|".join(inserts))
+        markdown = placeholders.sub(lambda match: inserts[match[0]], markdown)
     if not markdown:
         raise PaperError("HTML 没有可用的 Markdown 正文。")
-    return Extraction(markdown, "arxiv-html", warnings=list(dict.fromkeys(warnings)))
+    citation_title = soup.find("meta", attrs={"name": "citation_title"})
+    title = citation_title.get("content") if citation_title else None
+    return Extraction(markdown, "arxiv-html", warnings=list(dict.fromkeys(warnings)), title=title)
 
 
 def _pdf_headings(text: str, first_page: bool) -> str:
@@ -273,29 +340,52 @@ def pdf_to_markdown(path: Path, assets: Path) -> Extraction:
         import pymupdf4llm
 
         try:
-            with pymupdf.open(path) as doc:
+            with ExitStack() as stack:
+                doc = stack.enter_context(pymupdf.open(path))
                 if not doc.is_pdf or doc.needs_pass:
                     raise PaperError("输入不是可读取的 PDF，或 PDF 需要密码。")
+                title = (doc.metadata or {}).get("title")
                 has_text = [bool(re.search(r"\w", page.get_text())) for page in doc]
                 if not any(has_text):
                     raise PaperError("PDF 没有可读取的文本层，可能是扫描件。请先做 OCR 再导入。")
+                warnings = ["PDF 版面、图表和公式是尽力提取；复杂公式请与原 PDF 核对。"]
+                caption_pages = {page.number + 1 for page in doc if page_captions(page)}
+                text_doc, markers, full_pages = prepare_local_visuals(doc, stack, assets, warnings)
                 fn = pymupdf4llm.to_markdown
                 options = dict(page_chunks=True, write_images=True, image_path=str(assets), show_progress=False)
                 supported = signature(fn).parameters
                 for k, v in {"use_ocr": False, "header": False, "footer": False, "page_separators": False,
-                             "filename": "paper"}.items():
+                             "filename": "paper", "table_strategy": None}.items():
                     if k in supported:
                         options[k] = v
-                pages = fn(doc, **options)
+                pages = fn(text_doc, **options)
         except (RuntimeError, ValueError, OSError) as exc:
             raise PaperError(f"无法解析 PDF：{exc}") from exc
 
     chunks, ranges = [], []
     line = 0
-    warnings = ["PDF 版面、图表和公式是尽力提取；复杂公式请与原 PDF 核对。"]
+    in_refs = False
     for index, page in enumerate(pages, 1):
         text = page.get("text", "").replace(assets.as_posix() + "/", "./assets/")
+        if fallback := full_pages.get(index - 1):
+            # The full original page already contains those graphics.
+            text = re.sub(r"(?m)^[ \t]*!\[[^\n]*\]\(\./assets/[^\n]+\)[ \t]*$", "", text)
+            text += f"\n\n{fallback}\n"
+        for marker, image in markers.get(index - 1, {}).items():
+            anchored = rf"(?m)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?{marker}(?:\*\*)?[ \t]*$"
+            text, n = re.subn(anchored, lambda _: f"\n\n{image}\n\n", text, count=1)
+            if not n and marker in text:
+                text = text.replace(marker, f"\n\n{image}\n\n", 1)
+            elif not n:
+                text += f"\n\n{image}\n"
+                warnings.append(f"PDF 第 {index} 页的截图锚点未保留，截图附在该页提取内容之后。")
         text = _pdf_headings(re.sub(r"\n-{4,}\s*$", "", text).strip(), index == 1)
+        if PDF_REFERENCES_HEADING.search(text):
+            in_refs = True
+        elif in_refs and index in caption_pages:
+            # An unbookmarked aftermatter page can still have an explicit figure/table caption.
+            text = f"{PDF_REFERENCES_END}\n\n{text}"
+            in_refs = False
         if not has_text[index - 1]:
             warnings.append(f"PDF 第 {index} 页没有文本层，未对该页运行 OCR。")
         if not text:
@@ -306,7 +396,7 @@ def pdf_to_markdown(path: Path, assets: Path) -> Extraction:
         line = end + 1
     if not chunks:
         raise PaperError("PDF 提取结果为空，无法生成译稿。")
-    return Extraction("\n\n".join(chunks), "pdf", ranges, warnings)
+    return Extraction("\n\n".join(chunks), "pdf", ranges, warnings, title=title)
 
 
 def extract_input(source: tuple[str, str], work: Path) -> Extraction:

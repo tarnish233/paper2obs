@@ -160,8 +160,11 @@ def atomic_replace(path: Path, text: str) -> None:
             temp.unlink(missing_ok=True)
 
 
-def restore(block: Block, zh: str) -> str:
+def restore(block: Block, zh: str, *, escape_markdown: bool = True) -> str:
+    """Restore protected values, escaping Markdown syntax only for the note body."""
     _, protected = mask(block)
+    if not escape_markdown:
+        return MARKER.sub(lambda match: protected[match[0]], zh)
     result = []
     end = 0
     for match in MARKER.finditer(zh):

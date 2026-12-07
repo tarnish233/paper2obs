@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 
@@ -6,7 +7,10 @@ import pytest
 
 from paper2obs import PaperError
 from paper2obs import extract
-from paper2obs.work import load, plan_batches, prepare, reading_context
+from paper2obs.protocol import mask, submit
+from paper2obs.render import render
+from paper2obs.visuals import Caption, page_captions, visual_region
+from paper2obs.work import MD, load, plan_batches, prepare, reading_context
 
 HTML = b'''<!doctype html><html><body><nav>Navigation</nav><article class="ltx_document">
 <h1 class="ltx_title_document">A Simple Experiment</h1>
@@ -35,11 +39,11 @@ def test_arxiv_html_and_context(tmp_path, monkeypatch):
 
     def fetch(url, **_):
         seen.append(url)
-        return (HTML if url.endswith('00001v2') else b'png-test-bytes', url)
+        return (HTML if "/html/" in url else make_visual_pdf(), url)
 
     monkeypatch.setattr(extract, 'fetch', fetch)
     w = prepare(('arxiv', '2401.00001v2'), tmp_path / 'work')
-    assert seen == ['https://arxiv.org/html/2401.00001v2', 'https://arxiv.org/html/2401.00001v2/curve.png']
+    assert seen == ['https://arxiv.org/html/2401.00001v2', 'https://arxiv.org/pdf/2401.00001v2']
     assert (w.path / 'assets/figure-001.png').is_file()
     assert '## Abstract' in w.markdown and '$L(x)$' in w.markdown and '\\tag{2}' in w.markdown
     assert '```python\n# This is code\nx = 2\n```' in w.markdown
@@ -64,6 +68,184 @@ def test_arxiv_html_and_context(tmp_path, monkeypatch):
     (w.path / 'source.md').write_text(w.markdown + 'unexpected edit', encoding='utf-8')
     with pytest.raises(PaperError, match='原文或格式已变更'):
         load(w.path)
+
+
+def test_arxiv_uses_citation_title_when_heading_is_only_an_id(tmp_path, monkeypatch):
+    html = b'''<meta name="citation_title" content="A Simple Experiment">
+<article class="ltx_document"><h1>arXiv:2401.00001v2</h1>
+<p>We explain the results of an experiment using a quadratic loss and distinguish each parameter in model validation.</p>
+</article>'''
+    monkeypatch.setattr(extract, 'fetch', lambda url, **_: (html, url))
+    work = prepare(('arxiv', '2401.00001v2'), tmp_path / 'work')
+    assert work.meta['title'] == 'A Simple Experiment'
+    assert work.meta['title_block'] is None
+
+
+def make_visual_pdf() -> bytes:
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((50, 50), 'A Simple Experiment', fontsize=18)
+        page.insert_text((50, 76), 'Body above the figure belongs in the note.')
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 60), False)
+        pix.clear_with(100)
+        page.insert_image(pymupdf.Rect(140, 105, 210, 210), pixmap=pix)
+        pix.clear_with(160)
+        page.insert_image(pymupdf.Rect(345, 115, 415, 220), pixmap=pix)
+        page.insert_text((140, 246), 'Figure 1: Estimated loss.')
+        page.insert_text((50, 280), 'Body after the figure remains intact.')
+
+        for number, caption, cells in (
+            (1, 'Reported accuracy.', [('Metric', 'Value'), ('Accuracy', '95%'), ('Recall', '92%')]),
+            (2, 'Evaluated systems.', [('Model', 'Results', 'Cost'), ('Transformer', '28.4', '10^18'), ('RNN', '21.5', 'Baseline')]),
+        ):
+            page = doc.new_page()
+            page.insert_text((60, 63), f'Table {number}: {caption}')
+            for y in (82, 114, 146, 178):
+                page.draw_line((60, y), (505, y))
+            if number == 1:
+                for x in (60, 265, 505):
+                    page.draw_line((x, 82), (x, 178))
+            for row, values in enumerate(cells):
+                for x, text in zip((75, 275, 420), values):
+                    page.insert_text((x, 103 + row * 32), text)
+            page.insert_text((60, 216), 'A body paragraph following the table.')
+        return doc.tobytes()
+
+
+def test_arxiv_tables_are_original_pdf_crops_not_markup(tmp_path, monkeypatch):
+    tables = b'''<table><caption>Table 1: Reported accuracy.</caption><tr><th>Metric</th><th>Value</th></tr>
+<tr><td>Accuracy</td><td>95%</td></tr><tr><td>Recall</td><td>92%</td></tr></table>
+<figure><table onmouseover="not_usable()"><caption>Table 2: Evaluated systems.</caption>
+<tr><th>Model</th><th colspan="2">Results</th><th>Cost</th></tr>
+<tr><td>Transformer</td><td>28.4</td><td><math><msup><mn>10</mn><mn>18</mn></msup></math></td></tr>
+<tr><td>RNN</td><td>21.5</td><td>Baseline</td></tr></table></figure>
+<p>A body paragraph following the table.</p>'''
+    doc = HTML.replace(b'</section>\n<section><h2>References', tables + b'</section>\n<section><h2>References', 1)
+    pdf = make_visual_pdf()
+    seen = []
+
+    def fetch(url, **_):
+        seen.append(url)
+        return (doc if '/html/' in url else pdf), url
+
+    monkeypatch.setattr(extract, 'fetch', fetch)
+    work = prepare(('arxiv', '2401.00001v2'), tmp_path / 'work')
+    assert seen == ['https://arxiv.org/html/2401.00001v2', 'https://arxiv.org/pdf/2401.00001v2']
+    assert '![原文图片 1](./assets/figure-001.png)' in work.markdown
+    assert '![原文表格 1](./assets/table-002.png)' in work.markdown
+    assert '![原文表格 2](./assets/table-003.png)' in work.markdown
+    assert 'onmouseover' not in work.markdown and '<table' not in work.markdown
+    assert not any(t.type == 'table_open' for t in MD.parse(work.markdown))
+    assert 'Accuracy | 95%' in work.markdown and 'Transformer | 28.4' in work.markdown
+    assert any(b.kind == 'caption' and b.text == 'Table 2: Evaluated systems.' for b in work.blocks)
+    assert any(b.text == 'A body paragraph following the table.' for b in work.blocks)
+    assert all('28.4' not in b.text for b in work.blocks)
+    assert not work.meta['warnings']
+    rows = [{'id': b.id, 'zh': '译文。' + ' '.join(mask(b)[1])} for b in work.blocks]
+    submit(work, json.dumps(rows))
+    note, assets = render(work, tmp_path / 'out', method='Transformer')
+    output = note.read_text(encoding='utf-8')
+    assert assets == note.parent / 'Transformer.assets'
+    assert len(list(assets.glob('*.png'))) == 3
+    assert '\n![原文表格 2](./Transformer.assets/table-003.png)\n' in output
+    assert 'paper2obs:table-context' not in output and 'Transformer | 28.4' not in output
+    # A single original-PDF crop spans both separated raster panels.
+    group = pymupdf.Pixmap(assets / 'figure-001.png')
+    assert 790 < group.width < 840 and 320 < group.height < 375
+    with pymupdf.open(stream=pdf, filetype='pdf') as original:
+        page = original[0]
+        captions = page_captions(page)
+        box = visual_region(page, captions[0], captions)
+        pix = page.get_pixmap(clip=box, dpi=210, alpha=False, annots=False)
+        assert (assets / 'figure-001.png').read_bytes() == pix.tobytes('png')
+    for file in assets.glob('table-*.png'):
+        shot = pymupdf.Pixmap(file)
+        assert 1280 < shot.width < 1350 and 270 < shot.height < 310
+
+
+def test_neighboring_figures_with_separate_captions_are_not_joined():
+    with pymupdf.open(stream=make_visual_pdf(), filetype='pdf') as doc:
+        page = doc[0]
+        caption = page_captions(page)[0]
+        other = Caption('figure', '2', 'Figure 2: Independent panel.', 0, pymupdf.Rect(345, 229, 450, 249))
+        box = visual_region(page, caption, [caption, other])
+        assert box is not None and box.x1 < 220
+
+
+def test_known_page_fallback_and_unknown_caption(tmp_path, monkeypatch):
+    raw = HTML.replace(b'Figure 1: Estimated loss.', b'Figure 8: A recognized caption.')
+    raw = raw.replace(b'</article>', b'<figure><figcaption>Figure 9: No matching caption.</figcaption></figure></article>')
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=410, height=610)
+        page.insert_text((60, 80), 'Figure 8: A recognized caption.')
+        pdf = doc.tobytes()
+    monkeypatch.setattr(extract, 'fetch', lambda url, **_: (pdf, url))
+    result = extract.html_to_markdown(raw, 'https://arxiv.org/html/2401.00001v2', tmp_path)
+    assert '![原文图片 8（PDF 第 1 页）](./assets/figure-001.png)' in result.markdown
+    assert 'Figure 9: No matching caption.' in result.markdown
+    assert result.markdown.count('［未能定位原文图表截图］') == 1
+    assert len(list(tmp_path.glob('*.png'))) == 1
+    assert any('原 PDF 第 1 页' in w for w in result.warnings)
+    assert any('图 9未能' in w for w in result.warnings)
+
+
+def test_local_pdf_screenshots_keep_caption_and_do_not_alter_input(tmp_path):
+    input_pdf = tmp_path / 'visualized.pdf'
+    original = make_visual_pdf()
+    input_pdf.write_bytes(original)
+    work = prepare(('pdf', str(input_pdf)), tmp_path / 'work')
+    assert input_pdf.read_bytes() == original
+    assert '![原文图片 1](./assets/figure-001.png)' in work.markdown
+    assert '![原文表格 1](./assets/table-002.png)' in work.markdown
+    assert '![原文表格 2](./assets/table-003.png)' in work.markdown
+    assert 'P2OBSVIS' not in work.markdown
+    assert not any(t.type == 'table_open' for t in MD.parse(work.markdown))
+    assert any(b.text == 'Body after the figure remains intact.' for b in work.blocks)
+    assert any(b.kind == 'caption' and b.text.startswith('Table 2:') for b in work.blocks)
+
+
+def test_pdf_metadata_title_is_used_when_there_is_no_title_heading(tmp_path):
+    pdf = tmp_path / '2401.00001.pdf'
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((60, 85), 'We report the result of a preliminary study.')
+        doc.set_metadata({'title': 'A Metadata Title'})
+        doc.save(pdf)
+    work = prepare(('pdf', str(pdf)), tmp_path / 'work')
+    assert work.meta['title'] == 'A Metadata Title' and work.meta['title_block'] is None
+    submit(work, json.dumps([{'id': b.id, 'zh': '测试译文。'} for b in work.blocks]))
+    note, _ = render(load(work.path), tmp_path / 'out', method='Method-X')
+    assert note.name == 'Method-X：A Metadata Title.md'
+    assert 'aliases: ["A Metadata Title"]' in note.read_text(encoding='utf-8')
+
+
+def test_pdf_captioned_appendix_survives_reference_omission(tmp_path):
+    path = tmp_path / 'appendix.pdf'
+    with pymupdf.open() as doc:
+        p = doc.new_page()
+        p.insert_text((60, 50), 'Appendix Test', fontsize=22, fontname='hebo')
+        p.insert_text((60, 90), 'The main paper provides a worked example.')
+        p = doc.new_page()
+        p.insert_text((60, 50), 'References', fontsize=16, fontname='hebo')
+        p.insert_text((60, 90), 'An earlier entry belongs to the bibliography.')
+        p = doc.new_page()
+        p.insert_text((60, 50), 'Additional Visualizations', fontsize=13, fontname='hebo')
+        p.insert_text((60, 100), 'Figure 7: An appendix plot.')
+        p.insert_text((60, 150), 'The appendix text is still useful.')
+        doc.save(path)
+    work = prepare(('pdf', str(path)), tmp_path / 'work')
+    assert 'paper2obs:end-references' in work.markdown
+    assert work.markdown.count('Figure 7: An appendix plot.') == 1
+    assert any(b.kind == 'caption' and b.text == 'Figure 7: An appendix plot.' for b in work.blocks)
+    rows = [{'id': b.id, 'zh': '译文。' + ' '.join(mask(b)[1])} for b in work.blocks]
+    submit(work, json.dumps(rows))
+    note, _ = render(work, tmp_path / 'out')
+    markdown = note.read_text(encoding='utf-8')
+    assert 'An earlier entry belongs to the bibliography.' not in markdown
+    assert 'paper2obs:end-references' not in markdown
+    assert '原文图表（PDF 第 3 页）' in markdown
+    assert 'Figure 7: An appendix plot.' in markdown
+    assert 'The appendix text is still useful.' in markdown
 
 
 def make_pdf(path: Path):

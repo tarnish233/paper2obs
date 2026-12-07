@@ -7,6 +7,8 @@ name = "paper2obs"
 version = "0.1.0"
 description = "Turn arXiv papers and local PDFs into paragraph-aligned bilingual Obsidian notes"
 readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "beautifulsoup4>=4.12,<5",
@@ -19,11 +21,16 @@ dependencies = [
 [project.scripts]
 paper2obs = "paper2obs.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/tarnish233/paper2obs"
+Issues = "https://github.com/tarnish233/paper2obs/issues"
+
 [dependency-groups]
 dev = ["pytest>=8,<10"]
+release = ["certifi", "pyinstaller==6.22.3; python_version < '3.16'"]
 
 [tool.uv.build-backend]
-source-include = [".agents/skills/paper2obs/SKILL.md"]
+source-include = [".agents/skills/paper2obs/SKILL.md", "THIRD_PARTY_NOTICES.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
