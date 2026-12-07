@@ -1,0 +1,54 @@
+name: Update Homebrew tap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: tooling
+      - name: Check out Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          repository: tarnish233/homebrew-tap
+          ref: main
+          path: tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test updater
+        run: python -m unittest discover -s tooling/scripts -p 'test_update_homebrew.py' -v
+      - name: Verify release asset and update formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tooling/scripts/update_homebrew.py tap/Formula/paper2obs.rb
+      - name: Validate and push update
+        working-directory: tap
+        run: |
+          ruby -c Formula/paper2obs.rb
+          git diff --check
+          if git diff --quiet -- Formula/paper2obs.rb; then
+            echo "Formula is already current."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/paper2obs.rb
+          git commit -m "chore: update paper2obs formula"
+          git push origin HEAD:main
