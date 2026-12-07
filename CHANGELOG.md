@@ -8,6 +8,7 @@
 - Obsidian 阅读视图提供逐段左英右中布局，标题保留编号；图、组图和表格在原 PDF 页面上截取，成品不重建表格。
 - 提供 `prepare`、`batch`、`submit`、`check`、`render`、`translate` 和 `css` 命令，以及同源的 `paper2obs` Skill。
 - macOS Apple Silicon 独立包包含 Python 运行时、PyMuPDF/PyMuPDF4LLM、Skill、Obsidian CSS 和用户级安装脚本，不依赖预装 Python 或 `uv`。
+- 可通过 Homebrew tap 安装：`brew install tarnish233/tap/paper2obs`。
 - 默认使用 `method：title` 命名笔记；`--method` 为附件目录指定方法名，不覆盖已有笔记或附件。
 - 项目以 AGPL-3.0-only 发布；第三方许可证和对应源码列在 `THIRD_PARTY_NOTICES.md`。
 

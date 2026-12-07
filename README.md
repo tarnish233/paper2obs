@@ -4,7 +4,16 @@
 
 ## 安装
 
-**macOS Apple Silicon 发布包**不需要预装 Python 或 `uv`。解压后可以直接运行 `./app/paper2obs --version`，或执行 `./install.sh` 安装到用户目录。包内附 Skill 和 CSS，见[发布包安装说明](packaging/macos/README.md)。
+**Homebrew（推荐，macOS Apple Silicon）**不需要预装 Python 或 `uv`：
+
+```bash
+brew install tarnish233/tap/paper2obs
+paper2obs --version
+```
+
+Formula 安装 GitHub Release 的预编译包，升级用 `brew upgrade tarnish233/tap/paper2obs`，卸载用 `brew uninstall tarnish233/tap/paper2obs`。随包 Skill 位于 `$(brew --prefix paper2obs)/libexec/skills/paper2obs/SKILL.md`。目前只提供 macOS Apple Silicon 包。
+
+**手动安装发布包**：解压后可以直接运行 `./app/paper2obs --version`，或执行 `./install.sh` 安装到用户目录。包内附 Skill 和 CSS，见[发布包安装说明](packaging/macos/README.md)。
 
 **源码运行**需要 Python 3.10+ 和 [uv](https://docs.astral.sh/uv/)。在本仓库中：
 
