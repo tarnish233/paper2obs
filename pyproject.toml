@@ -1,0 +1,29 @@
+[build-system]
+requires = ["uv_build>=0.10,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "paper2obs"
+version = "0.1.0"
+description = "Turn arXiv papers and local PDFs into paragraph-aligned bilingual Obsidian notes"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "beautifulsoup4>=4.12,<5",
+    "markdownify>=1.2,<2",
+    "markdown-it-py>=3,<5",
+    "mdit-py-plugins>=0.4,<1",
+    "pymupdf4llm>=0.0.27,<1",
+]
+
+[project.scripts]
+paper2obs = "paper2obs.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.uv.build-backend]
+source-include = [".agents/skills/paper2obs/SKILL.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

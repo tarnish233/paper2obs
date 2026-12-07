@@ -1,0 +1,10 @@
+.venv/
+.paper2obs/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.DS_Store
+.env
+build/
+dist/
+*.egg-info/
