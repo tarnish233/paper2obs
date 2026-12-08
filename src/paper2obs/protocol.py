@@ -1,26 +1,39 @@
 """LLM data contract and validation. Source content is never executable."""
 
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
+from functools import partial
 import json
+import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
 from . import PaperError
-from .work import Block, HEADING_NUMBER, Work, global_context, reading_context
+from .work import PROTECTION_VERSION, Block, HEADING_NUMBER, Work, global_context, reading_context
 
 MARKER = re.compile(r"⟦[^⟧\r\n]+⟧")
-NUMBER = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:[.,]\d+)*|\.\d+)(?:[eE][+-]?\d+)?[%％]?(?![A-Za-z0-9_]|[.,]\d)"
-OPAQUE = re.compile(
+_NUMBER = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:[.,]\d+)*|\.\d+)(?:[eE][+-]?\d+)?"
+_NUMBER_END = r"[%％]?(?![A-Za-z0-9_]|[.,]\d)"
+_NUMBER_V1 = _NUMBER + _NUMBER_END
+_NUMBER_V2 = _NUMBER + r"(?:[A-Za-zµμ][\dA-Za-zµμ_]*)?" + _NUMBER_END
+_NUMBERED_WORD = r"(?<![\dA-Za-z_])(?=[\dA-Za-z_]*\d)[\dA-Za-z_]+"
+_LITERALS = (
     r"`+[^`\n]+`+"
     r"|(?<![\\$])\$(?!\$)(?:\\.|[^$\\\n])+\$"
     r"|!?\[(?:\\.|[^\]\\\n])*\]\((?:\\.|[^()\n]|\([^()\n]*\))*\)"
     r"|\[\d+(?:\s*[,–-]\s*\d+)*\]"
     r"|<(?:https?://|mailto:)[^>\n]+>"
     r"|https?://[^\s<>\[\]()]+(?<![.,;:])"
-    r"|" + MARKER.pattern + r"|" + NUMBER
+    r"|" + MARKER.pattern
 )
+_OPAQUE = {
+    1: re.compile(f"{_LITERALS}|{_NUMBER_V1}"),
+    2: re.compile(rf"{_LITERALS}|{_NUMBER_V2}|{_NUMBERED_WORD}|\d+"),
+}
+_UNPROTECTED = {1: re.compile(_NUMBER_V1), 2: re.compile(r"\d")}
 ESCAPE = re.compile(r"([\\`*_~=#{}\[\]<>$|])")
 LEADING_LIST = re.compile(r"^(\d*)([-+.)])(?= )")
 
@@ -31,7 +44,11 @@ zh 必须是单行中文译文，不加标题符号、列表符号、引号包�
 只返回 JSON 对象 {"translations":[{"id":"给定 ID","zh":"译文"}]}，每个目标 ID 恰好一次，不加代码围栏或解释。"""
 
 
-def mask(block: Block) -> tuple[str, dict[str, str]]:
+class BatchRejected(PaperError):
+    """The model response can be retried; workspace and I/O failures cannot."""
+
+
+def mask(block: Block, *, protection_version: int = PROTECTION_VERSION) -> tuple[str, dict[str, str]]:
     text = HEADING_NUMBER.sub("", block.text) if block.kind == "heading" else block.text
     protected: dict[str, str] = {}
 
@@ -40,14 +57,14 @@ def mask(block: Block) -> tuple[str, dict[str, str]]:
         protected[key] = match[0]
         return key
 
-    return OPAQUE.sub(remember, text), protected
+    return _OPAQUE[protection_version].sub(remember, text), protected
 
 
-def batch_payload(work: Work, targets: list[Block], read_chars: int) -> dict:
-    context = reading_context(work, targets, read_chars)
+def batch_payload(work: Work, targets: list[Block], read_chars: int, *, include_markdown: bool = True) -> dict:
+    context = reading_context(work, targets, read_chars, include_markdown=include_markdown)
     rows = []
     for block in targets:
-        text, protected = mask(block)
+        text, protected = mask(block, protection_version=work.protection_version)
         row = {"id": block.id, "kind": block.kind, "line": block.start + 1, "text": text, "protected": protected}
         if block.page is not None:
             row["page"] = block.page
@@ -96,11 +113,11 @@ def validate(work: Work, records: list, expected: set[str] | None = None) -> tup
         if not zh or any(c in zh for c in "\r\n\t"):
             errors.append(f"{key}: zh 必须是非空的单行译文。")
             continue
-        _, protected = mask(index[key])
+        _, protected = mask(index[key], protection_version=work.protection_version)
         if Counter(MARKER.findall(zh)) != Counter(protected.keys()):
             errors.append(f"{key}: 占位符缺失、多出或重复；应有 {', '.join(protected) or '无'}。")
             continue
-        if re.search(NUMBER, MARKER.sub("", zh)):
+        if _UNPROTECTED[work.protection_version].search(MARKER.sub("", zh)):
             errors.append(f"{key}: 出现未受保护的数字。应使用原文数字对应的占位符。")
             continue
         values[key] = zh
@@ -132,13 +149,42 @@ def status(work: Work) -> Status:
     return Status(values, [b.id for b in work.blocks if b.id not in values], errors)
 
 
+@contextmanager
+def checkpoint_writer(work: Work):
+    # Keep the sidecar inode stable, and let the OS release the lock on close or process exit.
+    with (work.path / ".translations.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}:
+                raise
+            raise PaperError("该工作区已有写入者；请等其完成后再提交或续跑。") from exc
+        yield partial(_submit_locked, work)
+
+
 def submit(work: Work, raw: str, expected: set[str] | None = None) -> int:
-    records = decode(raw)
+    with checkpoint_writer(work) as save:
+        return save(raw, expected)
+
+
+def _submit_locked(work: Work, raw: str, expected: set[str] | None = None) -> int:
+    try:
+        records = decode(raw)
+    except PaperError as exc:
+        raise BatchRejected(str(exc)) from exc
     if not records:
-        raise PaperError("没有可提交的译文。")
+        raise BatchRejected("没有可提交的译文。")
     values, errors = validate(work, records, expected)
     if errors:
-        raise PaperError("译文未提交：\n" + "\n".join(errors))
+        raise BatchRejected("译文未提交：\n" + "\n".join(errors))
     previous = status(work)
     if previous.errors:
         raise PaperError("已有 translations.jsonl 无法通过校验，请先修复：\n" + "\n".join(previous.errors))
@@ -160,9 +206,10 @@ def atomic_replace(path: Path, text: str) -> None:
             temp.unlink(missing_ok=True)
 
 
-def restore(block: Block, zh: str, *, escape_markdown: bool = True) -> str:
+def restore(block: Block, zh: str, *, protection_version: int = PROTECTION_VERSION,
+            escape_markdown: bool = True) -> str:
     """Restore protected values, escaping Markdown syntax only for the note body."""
-    _, protected = mask(block)
+    _, protected = mask(block, protection_version=protection_version)
     if not escape_markdown:
         return MARKER.sub(lambda match: protected[match[0]], zh)
     result = []

@@ -1,5 +1,6 @@
 """Render Markdown deterministically; emit no final note until all targets pass checks."""
 
+from dataclasses import dataclass
 import errno
 import json
 import os
@@ -11,12 +12,13 @@ import unicodedata
 from urllib.parse import quote
 
 from . import PaperError
+from .extract import versioned_arxiv_id
+from .markdown import MD, asset_images, rewrite_asset_images
 from .protocol import restore, status
 from .visuals import PDF_REFERENCES_END, TABLE_CONTEXT, VISUAL_MODE
-from .work import Block, HEADING_NUMBER, LIST_PREFIX, MD, Work, backmatter_ranges, clean_title
+from .work import Block, HEADING_NUMBER, LIST_PREFIX, SourceDocument, Work, clean_title
 
 
-ASSET_LINK = re.compile(r"(\]\()\./assets/([^/()\s]+)(?=\s|\))")
 _NAME_CHARACTERS = str.maketrans('/\\:<>"|?*#^[]', '／＼：＜＞＂｜？＊＃＾［］')
 _RESERVED_STEM = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", re.I)
 # Keep non-ASCII names readable; encode only what breaks a Markdown destination or round-tripping.
@@ -27,7 +29,7 @@ def _title_translation(work: Work, values: dict[str, str], *, markdown: bool = F
     title_id = work.meta["title_block"]
     if title_id in values:
         block = next(b for b in work.blocks if b.id == title_id)
-        return restore(block, values[title_id], escape_markdown=markdown)
+        return restore(block, values[title_id], protection_version=work.protection_version, escape_markdown=markdown)
     return None
 
 
@@ -79,32 +81,46 @@ def _column_pair(block: Block, source_line: str, zh: str) -> str:
     )
 
 
-def render_markdown(work: Work, values: dict[str, str], *, include_backmatter: bool = False) -> str:
+def _hidden_lines(work: Work, include_backmatter: bool) -> set[int]:
+    ranges = [] if include_backmatter else [(start, end) for start, end, _ in work.document.backmatter]
+    ranges.extend(t.map for t in work.document.tokens if t.type == "html_block" and t.map
+                  and (t.content.startswith(TABLE_CONTEXT) or t.content.strip() == PDF_REFERENCES_END))
+    return {line for start, end in ranges for line in range(start, end)}
+
+
+def render_markdown(work: Work, values: dict[str, str], *, include_backmatter: bool = False,
+                    attachments: Path | None = None) -> str:
     source = work.meta["source"]
     title = work.meta["title"]
     title_zh = clean_title(_title_translation(work, values))
-    origin = f"https://arxiv.org/abs/{source['locator']}" if source["kind"] == "arxiv" else Path(source["locator"]).name
+    locator = source["locator"]
     props = {"title": title} if title else {}
-    props.update(source=origin, extraction=source["extraction"], note_type="paper-translation")
+    if source["kind"] == "arxiv":
+        resolved = source.get("resolved_locator") or versioned_arxiv_id(locator)
+        props["source"] = f"https://arxiv.org/abs/{resolved or locator}"
+        if resolved:
+            props["source_id"] = f"arxiv:{resolved.casefold()}"
+    else:
+        props["source"] = Path(locator).name
+        if digest := source.get("sha256"):
+            props["source_id"] = f"pdf:sha256:{digest}"
+    props.update(extraction=source["extraction"], note_type="paper-translation")
     if aliases := list(dict.fromkeys(alias for alias in (title, title_zh) if alias)):
         props["aliases"] = aliases
     if title_zh:
         props["title_zh"] = title_zh
     props["cssclasses"] = ["paper2obs-columns"]
-    parts = ["---\n", *(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in props.items()), "tags: [paper]\n---\n\n"]
-    lines = work.lines
-    hidden = [] if include_backmatter else backmatter_ranges(work)
-    if TABLE_CONTEXT in work.markdown or PDF_REFERENCES_END in work.markdown:
-        hidden.extend(t.map for t in MD.parse(work.markdown) if t.type == "html_block" and t.map
-                      and (t.content.startswith(TABLE_CONTEXT) or t.content.strip() == PDF_REFERENCES_END))
-    for start, end in hidden:
-        lines[start:end] = [""] * (end - start)  # Keep original line indexes for reinsertion.
+    frontmatter = ["---\n", *(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in props.items()), "tags: [paper]\n---\n\n"]
+    parts = []
+    lines = list(work.lines)
+    for i in _hidden_lines(work, include_backmatter):
+        lines[i] = ""  # Keep original line indexes for reinsertion.
     cursor = 0
     for block in work.blocks:
         if not lines[block.start]:
             continue
         parts.extend(lines[cursor:block.start])
-        zh = restore(block, values[block.id])
+        zh = restore(block, values[block.id], protection_version=work.protection_version)
         if block.kind == "heading":
             parts.append(_column_heading(block, zh))
         else:
@@ -113,63 +129,71 @@ def render_markdown(work: Work, values: dict[str, str], *, include_backmatter: b
                 parts.append("\n")
         cursor = block.end
     parts.extend(lines[cursor:])
-    return "".join(parts)
+    body = "".join(parts)
+    if attachments is not None:
+        folder = _LINK_UNSAFE.sub(lambda match: quote(match[0], safe=""), attachments.name)
+        document = SourceDocument(body)
+        lines = list(document.lines)
+        rewrite_asset_images(document.tokens, lines, folder)
+        body = "".join(lines)
+    return "".join(frontmatter) + body
 
 
-def _check_workspace(work: Work) -> bool:
-    """Refuse legacy or unconverted workspaces; report whether the note will carry attachments."""
-    has_assets = ASSET_LINK.search(work.markdown) is not None
-    legacy = work.meta.get("visuals") != VISUAL_MODE and (has_assets or "复杂表格见原文" in work.markdown)
-    table = any(t.type == "table_open" or (t.type == "html_block" and re.search(r"<table\b", t.content, re.I))
-                for t in MD.parse(work.markdown))
+def _attachment_sources(work: Work, include_backmatter: bool) -> tuple[Path, ...]:
+    tokens = work.document.tokens
+    images = list(asset_images(tokens))
+    legacy = work.meta.get("visuals") != VISUAL_MODE and (images or "复杂表格见原文" in work.markdown)
+    hidden = _hidden_lines(work, include_backmatter)
+    table = any((t.type == "table_open" or (t.type == "html_block" and re.search(r"<table\b", t.content, re.I)))
+                and (not t.map or t.map[0] not in hidden) for t in tokens)
     if legacy or table:
         raise PaperError("工作区仍含旧版图表或未转换的表格，请从原文重新 prepare 到新工作区；旧译文不受影响。")
-    return has_assets
+    names = sorted({name for token, _, _, name in images if token.map[0] not in hidden})
+    return tuple(work.path / "assets" / name for name in names)
 
 
-def destination(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None,
-                values: dict[str, str] | None = None) -> tuple[Path | None, Path | None]:
-    has_assets = _check_workspace(work)
+@dataclass(frozen=True)
+class OutputPlan:
+    note: Path
+    attachments: Path | None
+    files: tuple[Path, ...]
+    predicted_conflicts: tuple[Path, ...]
+
+
+def _output_plan(work: Work, out_dir: Path, *, name: str | None, method: str | None,
+                 values: dict[str, str], include_backmatter: bool) -> OutputPlan:
+    files = _attachment_sources(work, include_backmatter)
     out_dir = out_dir.expanduser().resolve()
+    for parent in (out_dir, *out_dir.parents):
+        if parent.exists() and not parent.is_dir():
+            raise PaperError(f"输出目录不可用：{parent} 不是目录。")
     method_stem = _note_stem(method, option="--method") if method is not None else None
-    stem = _note_stem(name, option="--name") if name is not None else None
-    if stem is None and (values is not None or not work.meta["title_block"]):
-        title = _default_note_title(work, values or {})
-        stem = _note_stem(f"{method_stem}：{title}" if method_stem else title)
-    # An explicit method is known even when a translated title is not yet available.
-    asset_stem = method_stem or stem
-    note = out_dir / f"{stem}.md" if stem else None
-    attachments = out_dir / f"{asset_stem}.assets" if asset_stem else None
-    for target in (note, attachments if has_assets else None):
-        if target is not None and (target.exists() or target.is_symlink()):
-            raise PaperError(f"输出已存在，不会覆盖笔记或附件：{target}")
-    return note, attachments
-
-
-def preflight(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None) -> list[Path]:
-    """Check what is already known before paid translation; return predicted note conflicts.
-
-    The final note name depends on the translated title, so a conflict predicted from the
-    untranslated title is reported to the caller instead of raised; render still refuses to
-    overwrite anything.
-    """
-    has_assets = _check_workspace(work)
-    out_dir = out_dir.expanduser().resolve()
-    method_stem = _note_stem(method, option="--method") if method is not None else None
-    if method_stem and has_assets:
-        attachments = out_dir / f"{method_stem}.assets"
-        if attachments.exists() or attachments.is_symlink():
-            raise PaperError(f"输出已存在，不会覆盖笔记或附件：{attachments}")
+    title_id = work.meta["title_block"]
+    final = name is not None or title_id is None or title_id in values
     if name is not None:
-        note = out_dir / f"{_note_stem(name, option='--name')}.md"
-        if note.exists() or note.is_symlink():
-            raise PaperError(f"输出已存在，不会覆盖笔记或附件：{note}")
-        return []
-    if not work.meta["title"]:
-        raise PaperError("未识别到可用的论文题名，请用 --name 指定完整笔记名称。")
-    title = work.meta["title"]
-    predicted = out_dir / f"{_note_stem(f'{method_stem}：{title}' if method_stem else title)}.md"
-    return [predicted] if predicted.exists() or predicted.is_symlink() else []
+        stem = _note_stem(name, option="--name")
+    else:
+        title = _default_note_title(work, values)
+        stem = _note_stem(f"{method_stem}：{title}" if method_stem else title)
+    note = out_dir / f"{stem}.md"
+    attachments = out_dir / f"{method_stem or stem}.assets" if files else None
+    predicted = []
+    for target, known in ((note, final), (attachments, final or method_stem is not None)):
+        if target is not None and (target.exists() or target.is_symlink()):
+            if known:
+                raise PaperError(f"输出已存在，不会覆盖笔记或附件：{target}")
+            predicted.append(target)
+    for file in files:
+        if not file.is_file() or file.is_symlink():
+            raise PaperError(f"原文引用的附件不存在或不可用：{file}")
+    return OutputPlan(note, attachments, files, tuple(predicted))
+
+
+def preflight(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None,
+              values: dict[str, str] | None = None, include_backmatter: bool = False) -> list[Path]:
+    """Reject known conflicts; only warn when a title translation could still change the paths."""
+    return list(_output_plan(work, out_dir, name=name, method=method, values=values or {},
+                             include_backmatter=include_backmatter).predicted_conflicts)
 
 
 def _publish(temp: Path, note: Path, markdown: str) -> None:
@@ -181,9 +205,17 @@ def _publish(temp: Path, note: Path, markdown: str) -> None:
     except OSError as exc:
         if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}:
             raise
-        # Some network and cloud mounts reject hard links; exclusive create keeps the same guarantee.
-        with open(note, "x", encoding="utf-8") as f:
-            f.write(markdown)
+        # Exclusive create preserves non-overwrite; on error remove only the file we created.
+        created = committed = False
+        try:
+            with open(note, "x", encoding="utf-8") as f:
+                created = True
+                f.write(markdown)
+            note.chmod(0o644)
+            committed = True
+        finally:
+            if created and not committed:
+                note.unlink(missing_ok=True)
 
 
 def render(work: Work, out_dir: Path, *, name: str | None = None, method: str | None = None,
@@ -193,38 +225,37 @@ def render(work: Work, out_dir: Path, *, name: str | None = None, method: str | 
         missing = ", ".join(report.missing[:10])
         detail = "；".join(report.errors[:4])
         raise PaperError(f"质检未通过，不写入 Vault。缺译 {len(report.missing)} 块（{missing}）。{detail}")
-    note, attachments = destination(work, out_dir, name=name, method=method, values=report.values)
-    if note is None or attachments is None:
-        raise PaperError("无法确定输出路径，请用 --name 指定完整笔记名称。")
-    markdown = render_markdown(work, report.values, include_backmatter=include_backmatter)
-    assets = work.path / "assets"
-    files = sorted({assets / m[2] for m in ASSET_LINK.finditer(markdown)})
-    folder = _LINK_UNSAFE.sub(lambda match: quote(match[0], safe=""), attachments.name)
-    markdown = ASSET_LINK.sub(rf"\g<1>./{folder}/\g<2>", markdown)
-    for file in files:
-        if not file.is_file() or file.is_symlink():
-            raise PaperError(f"原文引用的附件不存在或不可用：{file}")
+    plan = _output_plan(work, out_dir, name=name, method=method, values=report.values,
+                        include_backmatter=include_backmatter)
+    note, attachments = plan.note, plan.attachments
+    markdown = render_markdown(work, report.values, include_backmatter=include_backmatter, attachments=attachments)
     note.parent.mkdir(parents=True, exist_ok=True)
-    copied = False
+    created_assets = published = False
     temp = None
     try:
         with NamedTemporaryFile("w", encoding="utf-8", dir=note.parent, delete=False) as f:
             temp = Path(f.name)
             f.write(markdown)
         os.chmod(temp, 0o644)
-        if files:
-            attachments.mkdir()
-            copied = True
-            for file in files:
+        if attachments is not None:
+            try:
+                attachments.mkdir()
+            except FileExistsError as exc:
+                raise PaperError(f"输出已存在，不会覆盖附件：{attachments}") from exc
+            created_assets = True
+            for file in plan.files:
                 shutil.copy2(file, attachments / file.name)
         _publish(temp, note, markdown)
+        published = True
+    except FileExistsError as exc:
+        raise PaperError(f"输出已存在，不会覆盖笔记：{note}") from exc
     except OSError as exc:
-        if copied:
-            shutil.rmtree(attachments)
-        if isinstance(exc, FileExistsError):
-            raise PaperError(f"输出已存在，不会覆盖笔记：{note}") from exc
         raise PaperError(f"无法发布笔记：{exc}") from exc
     finally:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
-    return note, attachments if copied else None
+        try:
+            if attachments is not None and created_assets and not published:
+                shutil.rmtree(attachments)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+    return note, attachments

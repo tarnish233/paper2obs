@@ -1,0 +1,13 @@
+name: paper2obs-release
+channels:
+  - conda-forge
+dependencies:
+  # Keep these versions in sync with THIRD_PARTY_NOTICES.md and the bundled licenses.
+  - python=3.13.13
+  - openssl=3.6.5
+  - libffi=3.5.2
+  - libexpat=2.8.1
+  - liblzma=5.8.3
+  - libmpdec=4.0.0
+  - libzlib=1.3.2
+  - bzip2=1.0.8

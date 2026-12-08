@@ -2,13 +2,14 @@
 
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass, field
+from hashlib import sha256
 from html import escape
+from http.client import HTTPException
 from inspect import signature
 from pathlib import Path
 import re
 import shutil
 import sys
-from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -16,14 +17,19 @@ from bs4 import BeautifulSoup, Comment, NavigableString
 from markdownify import MarkdownConverter
 
 from . import PaperError
-from .visuals import (PDF_REFERENCES_END, TABLE_CONTEXT, caption_key, match_caption, match_unnumbered_table,
-                      page_captions, prepare_local_visuals, save_visual, visual_region)
+from .visuals import (PDF_REFERENCES_END, TABLE_CONTEXT, TableIndex, caption_key, match_caption, page_captions,
+                      prepare_local_visuals, save_visual, visual_region)
 
 ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z][a-z.\-]*/\d{7})(?:v[1-9]\d*)?", re.I)
 ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org", "static.arxiv.org"}
 PDF_SECTION = re.compile(r"^\*\*(\d+(?:\.\d+)*\.?)\*\*\s+\*\*([^*]+)\*\*$")
 PDF_NAMED_SECTION = re.compile(r"^\*\*(Abstract|References|Bibliography|Acknowledg(?:e)?ments)\*\*$", re.I)
-PDF_REFERENCES_HEADING = re.compile(r"^#{1,6}[ \t]+(?:\*\*)?(?:references|bibliography|literature cited|参考文献)"
+PDF_ATX = re.compile(r"^(#{1,6})[ \t]+(.+)$")
+PDF_COMMON_SECTION = re.compile(r"(?:abstract|introduction|background|related work|materials and methods|methods?|"
+                                r"methodology|results|discussion|conclusions?|references|bibliography|"
+                                r"literature cited|acknowledg(?:e)?ments?)\s*[:：]?", re.I)
+PDF_REFERENCES_HEADING = re.compile(r"^#{1,6}[ \t]+(?:\d+(?:\.\d+)*\.?[ \t]+)?"
+                                    r"(?:\*\*)?(?:references|bibliography|literature cited|参考文献)"
                                     r"[ \t]*[:：]?(?:\*\*)?[ \t]*$", re.I | re.M)
 
 
@@ -34,6 +40,8 @@ class Extraction:
     page_ranges: list[tuple[int, int, int]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     title: str | None = None
+    resolved_locator: str | None = None
+    input_sha256: str | None = None
 
 
 def arxiv_id(value: str) -> str | None:
@@ -47,6 +55,19 @@ def arxiv_id(value: str) -> str | None:
             return None
         value = parts[1].removesuffix(".pdf")
     return value if ARXIV_ID.fullmatch(value) else None
+
+
+def versioned_arxiv_id(value: str) -> str | None:
+    aid = arxiv_id(value)
+    return aid if aid and re.search(r"v[1-9]\d*$", aid) else None
+
+
+def file_sha256(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def source_locator(value: str) -> tuple[str, str]:
@@ -92,7 +113,7 @@ def fetch(url: str, limit: int = 50 * 1024 * 1024) -> tuple[bytes, str]:
             if len(data) > limit:
                 raise PaperError(f"arXiv 资源超出大小限制：{url}")
             return data, resp.geturl()
-    except (HTTPError, URLError, OSError) as exc:
+    except (HTTPException, OSError) as exc:
         raise PaperError(f"无法获取 {url}：{exc}") from exc
 
 
@@ -127,15 +148,21 @@ def _table_text(table, *, include_math=True) -> str:
                      for row in table.find_all("tr") if row.find_parent("table") is table)
 
 
-def _pdf_version(url: str, asset_base: str, article) -> str | None:
+def _pdf_version(url: str, asset_base: str, article, canonical: str | None) -> str | None:
     aid = arxiv_id(url)
     if not aid or re.search(r"v[1-9]\d*$", aid):
         return aid
     version = re.compile(rf"(?:^|/)({re.escape(aid)}v[1-9]\d*)(?=/|$)")
     versions = set()
-    for image in article.find_all("img", src=True):
+    evidence = [asset_base, *(image["src"] for image in article.find_all("img", src=True))]
+    if canonical:
         try:
-            link = urljoin(asset_base, image["src"])
+            evidence.append(urljoin(url, canonical))
+        except ValueError:
+            pass
+    for href in evidence:
+        try:
+            link = urljoin(asset_base, href)
             if _trusted_url(link) and (match := version.search(urlsplit(link).path)):
                 versions.add(match[1])
         except ValueError:
@@ -160,7 +187,8 @@ def _unmatched_visual(node, kind: str, number: str, context: str, url: str, asse
     return result
 
 
-def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: list[str], insert) -> None:
+def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: list[str], insert,
+                  aid: str | None) -> None:
     items = []
     for node in article.find_all(["figure", "table"]):
         if node.find_parent(["figure", "table"]):
@@ -184,9 +212,10 @@ def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: li
     with ExitStack() as stack, redirect_stdout(sys.stderr):
         pdf = None
         indexed = []
-        if aid := _pdf_version(url, asset_base, article):
+        if aid:
             try:
-                raw, _ = fetch(f"https://arxiv.org/pdf/{aid}")
+                raw, pdf_url = fetch(f"https://arxiv.org/pdf/{aid}")
+                _check_arxiv_version(aid, versioned_arxiv_id(pdf_url))
                 if not raw.startswith(b"%PDF-"):
                     raise PaperError("配套链接未返回 PDF")
                 pdf = stack.enter_context(pymupdf.open(stream=raw, filetype="pdf"))
@@ -196,6 +225,7 @@ def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: li
             except (PaperError, RuntimeError, ValueError, OSError) as exc:
                 pdf = None
                 warnings.append(f"无法读取配套原文 PDF：{exc}")
+        table_index = TableIndex(pdf) if pdf is not None else None
         for serial, (node, cap, label, table, kind) in enumerate(items, 1):
             context = _table_text(table) if table is not None else ""
             wanted = _table_text(table, include_math=False) if table is not None else ""
@@ -208,11 +238,12 @@ def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: li
                     caption = match_caption(pdf, indexed, label)
                     if caption is not None:
                         page = pdf[caption.page]
-                        box = visual_region(page, caption, indexed, wanted)
+                        boxes = table_index.boxes(page) if kind == "table" else None
+                        box = visual_region(page, caption, indexed, wanted, table_boxes=boxes)
                         result = save_visual(page, box, assets, serial, kind, number, context)
                         if box is None:
                             warnings.append(f"{heading} 边界无法可靠裁剪，保留原 PDF 第 {page.number + 1} 页截图。")
-                    elif not key and wanted and (match := match_unnumbered_table(pdf, wanted)):
+                    elif not key and wanted and (match := table_index.match(wanted)):
                         page_no, box = match
                         result = save_visual(pdf[page_no], box, assets, serial, kind, context=context)
                 except (RuntimeError, ValueError, OSError) as exc:
@@ -230,13 +261,23 @@ def _html_visuals(article, url: str, asset_base: str, assets: Path, warnings: li
             insert(node, f"\n\n{result}\n\n")
 
 
-def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
+def _check_arxiv_version(requested: str, resolved: str | None) -> str | None:
+    pinned = versioned_arxiv_id(requested)
+    if pinned and resolved and pinned.casefold() != resolved.casefold():
+        raise PaperError(f"arXiv 返回了不同版本：请求 {pinned}，实际 {resolved}。")
+    return resolved or pinned
+
+
+def html_to_markdown(html: bytes, url: str, assets: Path, *, requested: str | None = None) -> Extraction:
     soup = BeautifulSoup(html, "html.parser", from_encoding="utf-8")
     article = soup.select_one("article.ltx_document, .ltx_document, article")
     if article is None or not article.select_one("p") or len(article.get_text(" ", strip=True)) < 100:
         raise PaperError("arXiv 未返回可用的 HTML 正文。")
     base = soup.find("base", href=True)
     asset_base = urljoin(url, base["href"]) if base else url
+    canonical = soup.find("link", rel="canonical", href=True)
+    aid = _pdf_version(url, asset_base, article, canonical["href"] if canonical else None)
+    resolved = _check_arxiv_version(requested or "", versioned_arxiv_id(aid or ""))
     warnings = []
     for unwanted in article.select("script, style, nav, noscript, iframe, .ltx_page_footer, .ltx_dates"):
         unwanted.decompose()
@@ -278,7 +319,7 @@ def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
         if parts and len(parts) == len(formulas):
             insert(equation, "\n\n" + "\n\n".join(parts) + "\n\n")
 
-    _html_visuals(article, url, asset_base, assets, warnings, insert)
+    _html_visuals(article, url, asset_base, assets, warnings, insert, resolved or aid)
 
     # LaTeXML sometimes emits code/listings as spans instead of <pre>.
     for listing in article.select(".ltx_listing"):
@@ -325,13 +366,15 @@ def html_to_markdown(html: bytes, url: str, assets: Path) -> Extraction:
         raise PaperError("HTML 没有可用的 Markdown 正文。")
     citation_title = soup.find("meta", attrs={"name": "citation_title"})
     title = citation_title.get("content") if citation_title else None
-    return Extraction(markdown, "arxiv-html", warnings=list(dict.fromkeys(warnings)), title=title)
+    return Extraction(markdown, "arxiv-html", warnings=list(dict.fromkeys(warnings)), title=title,
+                      resolved_locator=resolved)
 
 
-def _pdf_headings(text: str, first_page: bool) -> str:
+def _pdf_headings(text: str, first_page: bool, metadata_title: str | None = None) -> str:
     result = []
     fence = None
     title_found = False
+    metadata = " ".join((metadata_title or "").split()).casefold()
     for line in text.split("\n"):
         if marker := re.match(r"^\s*(`{3,}|~{3,})", line):
             tag = marker[1]
@@ -345,9 +388,17 @@ def _pdf_headings(text: str, first_page: bool) -> str:
                 line = f"{'#' * level} {match[1]} {match[2]}"
             elif match := PDF_NAMED_SECTION.fullmatch(line.strip()):
                 line = f"## {match[1]}"
-            elif first_page and not title_found and re.match(r"^#{1,2}\s+\*\*[^*]+\*\*\s*$", line):
-                line = "# " + line.lstrip("# ")
-                title_found = True
+            elif first_page and (match := PDF_ATX.fullmatch(line.strip())):
+                prefix, label = match.groups()
+                plain = " ".join(label.strip("* ").split())
+                if not title_found and plain and plain.casefold() == metadata:
+                    line = f"# {label}"
+                    title_found = True
+                elif prefix == "#":
+                    if title_found or PDF_COMMON_SECTION.fullmatch(plain):
+                        line = f"## {label}"
+                    else:
+                        title_found = True
         result.append(line)
     return "\n".join(result)
 
@@ -368,8 +419,8 @@ def pdf_to_markdown(path: Path, assets: Path) -> Extraction:
                 if not any(has_text):
                     raise PaperError("PDF 没有可读取的文本层，可能是扫描件。请先做 OCR 再导入。")
                 warnings = ["PDF 版面、图表和公式是尽力提取；复杂公式请与原 PDF 核对。"]
-                caption_pages = {page.number + 1 for page in doc if page_captions(page)}
-                text_doc, markers, full_pages = prepare_local_visuals(doc, stack, assets, warnings)
+                captions = [page_captions(page) for page in doc]
+                text_doc, markers, full_pages = prepare_local_visuals(doc, stack, assets, warnings, captions)
                 fn = pymupdf4llm.to_markdown
                 options = dict(page_chunks=True, write_images=True, image_path=str(assets), show_progress=False)
                 supported = signature(fn).parameters
@@ -398,10 +449,10 @@ def pdf_to_markdown(path: Path, assets: Path) -> Extraction:
             elif not n:
                 text += f"\n\n{image}\n"
                 warnings.append(f"PDF 第 {index} 页的截图锚点未保留，截图附在该页提取内容之后。")
-        text = _pdf_headings(re.sub(r"\n-{4,}\s*$", "", text).strip(), index == 1)
+        text = _pdf_headings(re.sub(r"\n-{4,}\s*$", "", text).strip(), index == 1, title)
         if PDF_REFERENCES_HEADING.search(text):
             in_refs = True
-        elif in_refs and index in caption_pages:
+        elif in_refs and captions[index - 1]:
             # An unbookmarked aftermatter page can still have an explicit figure/table caption.
             text = f"{PDF_REFERENCES_END}\n\n{text}"
             in_refs = False
@@ -423,20 +474,26 @@ def extract_input(source: tuple[str, str], work: Path) -> Extraction:
     assets = work / "assets"
     assets.mkdir()
     if kind == "pdf":
-        return pdf_to_markdown(Path(locator), assets)
+        path = Path(locator)
+        digest = file_sha256(path)
+        result = pdf_to_markdown(path, assets)
+        result.input_sha256 = digest
+        return result
     html_url = f"https://arxiv.org/html/{locator}"
     try:
         raw, resolved_url = fetch(html_url)
-        return html_to_markdown(raw, resolved_url, assets)
+        return html_to_markdown(raw, resolved_url, assets, requested=locator)
     except PaperError as cause:
         shutil.rmtree(assets)
         assets.mkdir()
-        raw, _ = fetch(f"https://arxiv.org/pdf/{locator}")
+        raw, resolved_url = fetch(f"https://arxiv.org/pdf/{locator}")
+        resolved = _check_arxiv_version(locator, versioned_arxiv_id(resolved_url))
         if not raw.startswith(b"%PDF-"):
             raise PaperError(f"arXiv HTML 不可用，且 PDF 链接未返回 PDF。{cause}") from cause
         original = work / "original.pdf"
         original.write_bytes(raw)
         result = pdf_to_markdown(original, assets)
         result.kind = "arxiv-pdf"
+        result.resolved_locator = resolved
         result.warnings.insert(0, f"arXiv HTML 不可用，已回退到 PDF：{cause}")
         return result

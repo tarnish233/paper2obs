@@ -1,12 +1,16 @@
 """Optional standalone OpenAI-compatible chat/completions adapter."""
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 import ipaddress
 import json
+from math import ceil
 import os
 import sys
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -15,6 +19,7 @@ from .protocol import SYSTEM_PROMPT
 
 RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 4
+MAX_RETRY_WAIT = 60
 MAX_RESPONSE = 8 * 1024 * 1024
 
 
@@ -54,9 +59,23 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _retry_delay(headers, attempt: int) -> int:
-    retry_after = str((headers or {}).get("Retry-After", ""))
-    return min(60, int(retry_after)) if retry_after.isdigit() else min(60, 2 ** attempt)
+def _retry_delay(headers, attempt: int, *, now: datetime | None = None) -> int:
+    retry_after = str((headers or {}).get("Retry-After", "")).strip()
+    if retry_after.isascii() and retry_after.isdecimal():
+        try:
+            return int(retry_after)
+        except ValueError:  # too many decimal digits to represent a practical delay
+            return MAX_RETRY_WAIT + 1
+    if retry_after:
+        try:
+            retry_time = parsedate_to_datetime(retry_after)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            if retry_time.tzinfo is None:
+                retry_time = retry_time.replace(tzinfo=timezone.utc)
+            return max(0, ceil((retry_time - (now or datetime.now(timezone.utc))).total_seconds()))
+    return 2 ** attempt
 
 
 def complete(settings: ApiSettings, payload: dict, feedback: str = "") -> str:
@@ -78,13 +97,17 @@ def complete(settings: ApiSettings, payload: dict, feedback: str = "") -> str:
                 raw = response.read(MAX_RESPONSE + 1)
             break
         except HTTPError as exc:
+            exc.close()
             if attempt == MAX_ATTEMPTS or exc.code not in RETRY_STATUS:
                 raise PaperError(f"LLM API 返回 HTTP {exc.code}；请检查模型、端点、账号和上下文预算。"
                                  "已保存通过校验的批次。") from exc
             delay = _retry_delay(exc.headers, attempt)
+            if delay > MAX_RETRY_WAIT:
+                raise PaperError(f"LLM API 返回 HTTP {exc.code}，要求等待超过 {MAX_RETRY_WAIT} 秒；"
+                                 "请按 Retry-After 等待后使用同一工作目录续跑。") from exc
             print(f"LLM API 返回 HTTP {exc.code}，{delay} 秒后重试（{attempt}/{MAX_ATTEMPTS - 1}）。", file=sys.stderr)
             time.sleep(delay)
-        except (URLError, OSError) as exc:
+        except (HTTPException, OSError) as exc:
             raise PaperError(f"LLM API 请求失败：{exc}。可用同一工作目录续跑。") from exc
     if len(raw) > MAX_RESPONSE:
         raise PaperError("LLM 响应过大，请减小 --target-chars。")

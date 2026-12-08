@@ -1,3 +1,4 @@
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 import re
@@ -6,7 +7,8 @@ import pymupdf
 import pytest
 
 from paper2obs import PaperError
-from paper2obs import extract
+from paper2obs import extract, visuals
+from paper2obs.cli import main
 from paper2obs.protocol import mask, submit
 from paper2obs.render import render
 from paper2obs.visuals import Caption, page_captions, visual_region
@@ -236,6 +238,67 @@ def test_local_pdf_screenshots_keep_caption_and_do_not_alter_input(tmp_path):
     assert any(b.kind == 'caption' and b.text.startswith('Table 2:') for b in work.blocks)
 
 
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_rotated_pdf_screenshot_keeps_original_figure_pixels(tmp_path, rotation):
+    path = tmp_path / "rotated.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=650)
+        page.insert_text((60, 75), "This page contains the original figure.")
+        page.draw_rect(pymupdf.Rect(100, 130, 230, 230), fill=(0, 0, 1), color=(0, 0, 1))
+        page.insert_text((100, 251), "Figure 1: A blue rectangle.")
+        page.set_rotation(rotation)
+        doc.save(path)
+    work = prepare(("pdf", str(path)), tmp_path / "work")
+    shot = pymupdf.Pixmap(work.path / "assets/figure-001.png")
+    assert shot.pixel(shot.width // 2, shot.height // 2) == (0, 0, 255)
+    assert "./assets/figure-001.png" in work.markdown
+
+
+def test_rotated_table_detection_is_in_the_same_coordinates_as_the_caption():
+    with pymupdf.open(stream=make_visual_pdf(), filetype="pdf") as doc:
+        page = doc[1]
+        expected = visuals.detected_tables(page)
+        assert expected
+        page.set_rotation(90)
+        assert visuals.detected_tables(page) == expected
+        captions = page_captions(page)
+        assert visual_region(page, captions[0], captions) is not None
+
+
+def test_companion_table_index_scans_each_page_once(monkeypatch):
+    calls = []
+    detect = visuals.detected_tables
+
+    def count(page):
+        calls.append(page.number)
+        return detect(page)
+
+    monkeypatch.setattr(visuals, "detected_tables", count)
+    with pymupdf.open(stream=make_visual_pdf(), filetype="pdf") as doc:
+        index = visuals.TableIndex(doc)
+        assert index.boxes(doc[1])
+        assert index.match("Metric Value Accuracy 95 Recall 92")[0] == 1
+        assert index.match("Unrelated numbers for a completely different example") is None
+        assert sorted(calls) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("heading", [None, "Introduction"])
+def test_pdf_does_not_drop_a_single_word_title_or_mistake_introduction_for_it(tmp_path, heading):
+    path = tmp_path / "paper.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        if heading:
+            page.insert_text((60, 55), heading, fontsize=20, fontname="hebo")
+        page.insert_text((60, 100), "This paper reports a practical experiment.")
+        doc.set_metadata({"title": "Graphormer"})
+        doc.save(path)
+    work = prepare(("pdf", str(path)), tmp_path / "work")
+    assert work.meta["title"] == "Graphormer"
+    assert work.meta["title_block"] is None
+    if heading:
+        assert work.blocks[0].level == 2
+
+
 def test_pdf_metadata_title_is_used_when_there_is_no_title_heading(tmp_path):
     pdf = tmp_path / '2401.00001.pdf'
     with pymupdf.open() as doc:
@@ -312,6 +375,71 @@ def test_native_pdf_and_arxiv_fallback(tmp_path, monkeypatch):
     assert w.meta['source']['extraction'] == 'arxiv-pdf'
     assert (w.path / 'original.pdf').is_file()
     assert any('已回退到 PDF' in note for note in w.meta['warnings'])
+
+
+def test_truncated_arxiv_html_still_falls_back_to_pdf(tmp_path, monkeypatch):
+    seen = []
+
+    class FixtureResponse:
+        def open(self, request, **_):
+            self.url = request.full_url
+            seen.append(self.url)
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def read(self, _):
+            if "/html/" in self.url:
+                raise IncompleteRead(b"partial HTML")
+            return make_visual_pdf()
+
+        def geturl(self):
+            return self.url
+
+    monkeypatch.setattr(extract, "build_opener", lambda *_: FixtureResponse())
+    work = prepare(("arxiv", "2401.00001v2"), tmp_path / "work")
+    assert seen == ["https://arxiv.org/html/2401.00001v2", "https://arxiv.org/pdf/2401.00001v2"]
+    assert work.meta["source"]["extraction"] == "arxiv-pdf"
+    assert any("已回退" in warning for warning in work.meta["warnings"])
+
+
+def test_arxiv_note_uses_the_resolved_version_for_identity(tmp_path, monkeypatch):
+    seen = []
+
+    def fetch(url, **_):
+        seen.append(url)
+        return (HTML if "/html/" in url else make_visual_pdf(), url)
+
+    monkeypatch.setattr(extract, "fetch", fetch)
+    work = prepare(("arxiv", "2401.00001"), tmp_path / "work")
+    assert seen == ["https://arxiv.org/html/2401.00001", "https://arxiv.org/pdf/2401.00001v2"]
+    assert work.meta["source"]["locator"] == "2401.00001"
+    assert work.meta["source"]["resolved_locator"] == "2401.00001v2"
+    submit(work, json.dumps([{"id": b.id, "zh": "译文。" + " ".join(mask(b)[1])} for b in work.blocks]))
+    note, _ = render(work, tmp_path / "out")
+    assert 'source: "https://arxiv.org/abs/2401.00001v2"' in note.read_text()
+    assert 'source_id: "arxiv:2401.00001v2"' in note.read_text()
+
+
+def test_local_pdf_identity_and_resume_check(tmp_path, capsys):
+    pdf = tmp_path / "paper.pdf"
+    make_pdf(pdf)
+    work = prepare(("pdf", str(pdf)), tmp_path / "work")
+    digest = extract.file_sha256(pdf)
+    assert work.meta["source"]["sha256"] == digest
+    submit(work, json.dumps([{"id": b.id, "zh": "译文。"} for b in work.blocks]))
+    note, _ = render(work, tmp_path / "out")
+    assert f'source_id: "pdf:sha256:{digest}"' in note.read_text()
+    # Alter the original at the same path without touching the workspace.
+    with pymupdf.open(pdf) as doc:
+        doc[0].insert_text((50, 300), "The paper was revised.")
+        doc.saveIncr()
+    assert main(["translate", str(pdf), "--work", str(work.path), "--out", str(tmp_path / "out")]) == 1
+    assert "原 PDF 内容已改变" in capsys.readouterr().err
 
 
 def test_scanned_pdf_fails_without_a_partial_workspace(tmp_path):

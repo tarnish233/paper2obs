@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from update_homebrew import update_formula
+from update_homebrew import fetch_release, update_formula
 
 FORMULA = """class Paper2obs < Formula
   desc "Turn arXiv papers and local PDFs into paragraph-aligned bilingual Obsidian notes"
@@ -37,6 +37,21 @@ class UpdateTests(unittest.TestCase):
             }],
         }
         self.download = Mock(return_value="b" * 64)
+
+    def test_fetches_exact_tag_for_the_publish_job(self):
+        with patch("update_homebrew.subprocess.check_output", return_value=json.dumps(self.release)) as fetch:
+            self.assertEqual(fetch_release("v0.1.2"), self.release)
+            fetch.assert_called_once_with(["gh", "api", "repos/tarnish233/paper2obs/releases/tags/v0.1.2"], text=True)
+
+    def test_manual_call_without_tag_uses_latest_stable(self):
+        with patch("update_homebrew.subprocess.check_output", return_value=json.dumps(self.release)) as fetch:
+            self.assertEqual(fetch_release(), self.release)
+            fetch.assert_called_once_with(["gh", "api", "repos/tarnish233/paper2obs/releases/latest"], text=True)
+
+    def test_rejects_release_detail_for_unrequested_tag(self):
+        with patch("update_homebrew.subprocess.check_output", return_value=json.dumps(self.release)):
+            with self.assertRaisesRegex(ValueError, "Unexpected release"):
+                fetch_release("v0.1.1")
 
     def test_update_rewrites_url_and_checksum(self):
         result = update_formula(self.text, self.release, self.download)
@@ -85,8 +100,8 @@ class UpdateTests(unittest.TestCase):
                     update_formula(self.text, {**self.release, "assets": assets}, self.download)
         self.download.assert_not_called()
 
-    def test_reads_assets_endpoint_when_release_detail_has_no_assets(self):
-        release = {**self.release, "id": 123, "assets": []}
+    def test_reads_assets_endpoint_when_release_detail_lacks_the_archive(self):
+        release = {**self.release, "id": 123, "assets": [{"name": "checksums.sha256"}]}
         with patch(
             "update_homebrew.subprocess.check_output",
             return_value=json.dumps(self.release["assets"]),

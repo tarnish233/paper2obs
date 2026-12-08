@@ -2,6 +2,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property
 from html import escape
 from pathlib import Path
 import re
@@ -73,10 +74,15 @@ def _distance(box: pymupdf.Rect, cap: pymupdf.Rect) -> tuple[str, float] | None:
     return None
 
 
+def _page_bounds(page: pymupdf.Page) -> pymupdf.Rect:
+    return page.rect * page.derotation_matrix
+
+
 def _graphic_boxes(page: pymupdf.Page) -> list[pymupdf.Rect]:
     images = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
     drawings = page.cluster_drawings(x_tolerance=8, y_tolerance=8)
-    return [b for b in (*images, *drawings) if b.width >= 24 and b.height >= 18 and b in page.rect]
+    bounds = _page_bounds(page)
+    return [b for b in (*images, *drawings) if b.width >= 24 and b.height >= 18 and b in bounds]
 
 
 def _figure_region(page: pymupdf.Page, cap: Caption, other_captions: list[Caption]) -> pymupdf.Rect | None:
@@ -87,13 +93,14 @@ def _figure_region(page: pymupdf.Page, cap: Caption, other_captions: list[Captio
     seed, side, _ = min(nearby, key=lambda p: (p[2] + (6 if p[1] == "below" else 0), -p[0].get_area()))
     included = [seed]
     box = pymupdf.Rect(seed)
+    max_gap = _page_bounds(page).width / 3
     # A short shared caption need not horizontally overlap every panel.
     for item in graphics:
         if item == seed or max(item.y0, seed.y0) >= min(item.y1, seed.y1):
             continue
         if (side == "above" and item.y1 > cap.box.y0) or (side == "below" and item.y0 < cap.box.y1):
             continue
-        if max(item.x0 - seed.x1, seed.x0 - item.x1) > page.rect.width / 3:
+        if max(item.x0 - seed.x1, seed.x0 - item.x1) > max_gap:
             continue
         if any((distance := _distance(item, c.box)) and distance[1] <= 45 for c in other_captions):
             continue
@@ -120,7 +127,8 @@ def detected_tables(page: pymupdf.Page) -> list[pymupdf.Rect]:
             box = pymupdf.Rect(table.bbox)
             if table.header.bbox:
                 box |= pymupdf.Rect(table.header.bbox)
-            result.append(box)
+            # find_tables returns display coordinates, unlike text and drawing extraction.
+            result.append(box * page.derotation_matrix)
     return result
 
 
@@ -201,7 +209,11 @@ def visual_region(page: pymupdf.Page, cap: Caption, captions: list[Caption], exp
         region = _table_region(page, cap, others, expected, detected_tables(page) if table_boxes is None else table_boxes)
     if region is None:
         return None
-    padded = (region + (-2, -2, 2, 2)) & page.rect
+    bounds = _page_bounds(page)
+    region = region & bounds
+    if region.is_empty:
+        return None
+    padded = (region + (-2, -2, 2, 2)) & bounds
     words = [pymupdf.Rect(w[:4]) for w in page.get_text("words")]
     for box in (padded, region):
         if not any(box.intersects(c.box) for c in (cap, *others)) and not _crosses_words(box, words):
@@ -209,22 +221,34 @@ def visual_region(page: pymupdf.Page, cap: Caption, captions: list[Caption], exp
     return None
 
 
-def match_unnumbered_table(doc: pymupdf.Document, text: str) -> tuple[int, pymupdf.Rect] | None:
-    wanted = _words(text)
-    matches = []
-    if wanted.total() < 5:
-        return None
-    for page in doc:
-        for box in detected_tables(page):
-            available = _words(page.get_textbox(box))
-            if _coverage(wanted, available) >= 0.90 and _coverage(available, wanted) >= 0.75:
-                matches.append((page.number, box))
-    return matches[0] if len(matches) == 1 else None
+class TableIndex:
+    """Reuse the companion PDF’s table detection for all HTML captions."""
+
+    def __init__(self, doc: pymupdf.Document):
+        self.doc = doc
+        self._boxes: dict[int, list[pymupdf.Rect]] = {}
+
+    def boxes(self, page: pymupdf.Page) -> list[pymupdf.Rect]:
+        if page.number not in self._boxes:
+            self._boxes[page.number] = detected_tables(page)
+        return self._boxes[page.number]
+
+    @cached_property
+    def _by_text(self):
+        return [(page.number, box, _words(page.get_textbox(box))) for page in self.doc for box in self.boxes(page)]
+
+    def match(self, text: str) -> tuple[int, pymupdf.Rect] | None:
+        wanted = _words(text)
+        if wanted.total() < 5:
+            return None
+        matches = [(number, box) for number, box, available in self._by_text
+                   if _coverage(wanted, available) >= 0.90 and _coverage(available, wanted) >= 0.75]
+        return matches[0] if len(matches) == 1 else None
 
 
 def save_visual(page: pymupdf.Page, box: pymupdf.Rect | None, assets: Path, serial: int, kind: str,
                 number: str = "", context: str = "") -> str:
-    rect = (box & page.rect) if box is not None else page.rect
+    rect = ((box * page.rotation_matrix) & page.rect) if box is not None else page.rect
     if rect.is_empty or rect.is_infinite:
         raise ValueError("Invalid visual crop bounds")
     dpi = min(210, max(1, int(3600 * 72 / max(rect.width, rect.height))))
@@ -242,14 +266,14 @@ def save_visual(page: pymupdf.Page, box: pymupdf.Rect | None, assets: Path, seri
 
 
 def prepare_local_visuals(doc: pymupdf.Document, stack, assets: Path,
-                          warnings: list[str]) -> tuple[pymupdf.Document, dict[int, dict[str, str]], dict[int, str]]:
+                          warnings: list[str], captions_by_page: list[list[Caption]]) -> tuple[pymupdf.Document, dict[int, dict[str, str]], dict[int, str]]:
     """Keep screenshots from the input. Mask only verified regions in a disposable text-extraction copy."""
     edited = None
     marks: dict[int, dict[str, str]] = {}
     full_pages: dict[int, str] = {}
     serial = 0
     for page in doc:
-        captions = page_captions(page)
+        captions = captions_by_page[page.number]
         tables = detected_tables(page)
         regions = []
         ambiguous = False
@@ -262,17 +286,23 @@ def prepare_local_visuals(doc: pymupdf.Document, stack, assets: Path,
         if not ambiguous:
             for box in tables:
                 if not any(box.intersects(old) for old, *_ in regions) and not any(box.intersects(c.box) for c in captions):
-                    regions.append(((box + (-2, -2, 2, 2)) & page.rect, "table", ""))
+                    regions.append(((box + (-2, -2, 2, 2)) & _page_bounds(page), "table", ""))
             # Don't redact through nearby text if an ambiguous boundary crosses a word.
             if regions:
                 words = [pymupdf.Rect(word[:4]) for word in page.get_text("words")]
                 ambiguous = any(_crosses_words(box, words) for box, *_ in regions)
-        if not regions and not ambiguous:
+        if not regions and not ambiguous and not page.rotation:
             continue
         if edited is None:
             edited = stack.enter_context(pymupdf.open())
             edited.insert_pdf(doc)
         private_page = edited[page.number]
+        if page.rotation:
+            # The text engine lays out horizontal text in unrotated page coordinates.
+            # Keep the source orientation for the screenshots, but not for this private copy.
+            private_page.set_rotation(0)
+        if not regions and not ambiguous:
+            continue
         if ambiguous:
             serial += 1
             md = save_visual(page, None, assets, serial, "page")

@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -9,16 +10,14 @@ import re
 from tempfile import TemporaryDirectory
 import unicodedata
 
-from markdown_it import MarkdownIt
-from mdit_py_plugins.dollarmath import dollarmath_plugin
-
 from . import PaperError
-from .extract import arxiv_id, extract_input, slug_for
+from .extract import arxiv_id, extract_input, slug_for, versioned_arxiv_id
+from .markdown import MD
 from .visuals import PDF_REFERENCES_END, VISUAL_MODE
 
 READ_CHARS = 90_000
 TARGET_CHARS = 6_000
-MD = MarkdownIt("commonmark").enable("table").use(dollarmath_plugin)
+PROTECTION_VERSION = 2
 LIST_PREFIX = re.compile(r"^( *)(?:[-+*]|\d+[.)]) +")
 HEADING_NUMBER = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s+")
 CAPTION = re.compile(r"^(?:figure|fig\.?|table|algorithm)\s+[A-Z]?\d", re.I)
@@ -39,48 +38,74 @@ class Block:
     page: int | None = None
 
 
+@dataclass(frozen=True)
+class SourceDocument:
+    markdown: str
+
+    @cached_property
+    def lines(self) -> tuple[str, ...]:
+        split = self.markdown.split("\n")
+        return tuple(line + "\n" for line in split[:-1]) + ((split[-1],) if split[-1] else ())
+
+    @cached_property
+    def offsets(self) -> tuple[int, ...]:
+        positions = [0]
+        for line in self.lines:
+            positions.append(positions[-1] + len(line))
+        return tuple(positions)
+
+    @cached_property
+    def tokens(self):
+        return MD.parse(self.markdown)
+
+    @cached_property
+    def backmatter(self) -> tuple[tuple[int, int, str], ...]:
+        return _backmatter_ranges(self)
+
+
 @dataclass
 class Work:
     path: Path
     meta: dict
-    markdown: str
+    document: SourceDocument
     blocks: list[Block]
 
     @property
-    def lines(self) -> list[str]:
-        split = self.markdown.split("\n")
-        return [line + "\n" for line in split[:-1]] + ([split[-1]] if split[-1] else [])
+    def markdown(self) -> str:
+        return self.document.markdown
 
-    def offsets(self) -> list[int]:
-        positions = [0]
-        for line in self.lines:
-            positions.append(positions[-1] + len(line))
-        return positions
+    @property
+    def lines(self) -> tuple[str, ...]:
+        return self.document.lines
 
-    def chapter_starts(self) -> list[int]:
+    @property
+    def protection_version(self) -> int:
+        return self.meta.get("protection_version", 1)
+
+    @cached_property
+    def chapter_starts(self) -> tuple[int, ...]:
         headings = [b for b in self.blocks if b.kind == "heading"]
         if headings and headings[0].level == 1 and not HEADING_NUMBER.match(headings[0].text):
             headings = headings[1:]  # the document title is not a chapter boundary
         if not headings:
-            return [0]
+            return (0,)
         level = min(h.level for h in headings)
-        return sorted({0, *(h.start for h in headings if h.level == level)})
+        return tuple(sorted({0, *(h.start for h in headings if h.level == level)}))
 
 
 def _plain(inline) -> str:
     return " ".join((child.content for child in inline.children or [] if child.type in {"text", "code_inline"}))
 
 
-def parse_blocks(markdown: str, pages=()) -> list[Block]:
-    tokens = MD.parse(markdown)
-    lines = markdown.split("\n")
+def parse_blocks(document: SourceDocument, pages=()) -> list[Block]:
+    tokens = document.tokens
+    lines = document.lines
     blocks: list[Block] = []
     list_indents: list[str] = []
     quote_depth = 0
-    refs_level = 0
+    references = iter((start, end) for start, end, kind in document.backmatter if kind == "references")
+    refs = next(references, None)
     for i, token in enumerate(tokens):
-        if token.type == "html_block" and token.content.strip() == PDF_REFERENCES_END:
-            refs_level = 0
         if token.type == "blockquote_open":
             quote_depth += 1
         if token.type == "blockquote_close":
@@ -94,6 +119,10 @@ def parse_blocks(markdown: str, pages=()) -> list[Block]:
         if token.type not in {"heading_open", "paragraph_open"} or not token.map or quote_depth:
             continue
         start, end = token.map
+        while refs and start >= refs[1]:
+            refs = next(references, None)
+        if refs and refs[0] < start < refs[1]:
+            continue  # keep the reference heading as a target, not the entries
         inline = tokens[i + 1]
         if inline.type != "inline":
             continue
@@ -102,16 +131,7 @@ def parse_blocks(markdown: str, pages=()) -> list[Block]:
         if level:
             if list_indents:  # preserve unusual headings nested inside list items as source
                 continue
-            if refs_level and level <= refs_level:
-                refs_level = 0
-            is_refs = REFERENCES.fullmatch(HEADING_NUMBER.sub("", plain))
-            if is_refs:
-                refs_level = level
-            elif refs_level:
-                continue
             kind = "heading"
-        elif refs_level:
-            continue
         elif list_indents:
             kind = "list_item"
         else:
@@ -124,9 +144,9 @@ def parse_blocks(markdown: str, pages=()) -> list[Block]:
     return blocks
 
 
-def backmatter_ranges(work: Work) -> list[tuple[int, int]]:
+def _backmatter_ranges(document: SourceDocument) -> tuple[tuple[int, int, str], ...]:
     """Find ranges of clearly headed references and acknowledgements in the original."""
-    tokens = MD.parse(work.markdown)
+    tokens = document.tokens
     headings = [(token.map[0], int(token.tag[-1]), HEADING_NUMBER.sub("", _plain(tokens[i + 1]).strip()))
                 for i, token in enumerate(tokens) if token.type == "heading_open" and token.level == 0 and token.map]
     breaks = [t.map[0] for t in tokens if t.type == "html_block" and t.map
@@ -134,15 +154,21 @@ def backmatter_ranges(work: Work) -> list[tuple[int, int]]:
     ranges = []
     end = 0
     for i, (start, level, name) in enumerate(headings):
-        if start < end or not (REFERENCES.fullmatch(name) or ACKNOWLEDGEMENTS.fullmatch(name)):
+        if start < end:
+            continue
+        if REFERENCES.fullmatch(name):
+            kind = "references"
+        elif ACKNOWLEDGEMENTS.fullmatch(name):
+            kind = "acknowledgements"
+        else:
             continue
         # Keep a separately labelled appendix even when its source level is inconsistent.
         end = next((line for line, depth, label in headings[i + 1:] if depth <= level or APPENDIX.match(label)),
-                   len(work.lines))
-        if REFERENCES.fullmatch(name):
+                   len(document.lines))
+        if kind == "references":
             end = next((b for b in breaks if start < b < end), end)
-        ranges.append((start, end))
-    return ranges
+        ranges.append((start, end, kind))
+    return tuple(ranges)
 
 
 def clean_title(value: str | None) -> str | None:
@@ -165,15 +191,18 @@ def clean_metadata_title(value: str | None) -> str | None:
     title = clean_title(value)
     if title is None:
         return None
-    if _FILENAME_TITLE.search(title) or "://" in title or _PLACEHOLDER_TITLE.fullmatch(title) or len(title.split()) < 2:
+    if _FILENAME_TITLE.search(title) or "://" in title or _PLACEHOLDER_TITLE.fullmatch(title):
         return None
     return title
 
 
-def _title_info(markdown: str, blocks: list[Block], metadata_title: str | None = None) -> tuple[str | None, str | None]:
-    tokens = MD.parse(markdown)
+def _title_info(document: SourceDocument, blocks: list[Block], metadata_title: str | None = None,
+                pages=()) -> tuple[str | None, str | None]:
+    tokens = document.tokens
+    first_page_end = next((end for _, end, page in pages if page == 1), 0) if pages else len(document.lines)
     for i, token in enumerate(tokens):
-        if token.type == "heading_open" and token.tag == "h1" and token.level == 0 and token.map:
+        if (token.type == "heading_open" and token.tag == "h1" and token.level == 0
+                and token.map and token.map[0] < first_page_end):
             if title := clean_title(_plain(tokens[i + 1])):
                 title_block = next((b.id for b in blocks if b.level == 1 and b.start == token.map[0]), None)
                 return title, title_block
@@ -194,16 +223,26 @@ def prepare(source: tuple[str, str], path: Path) -> Work:
         staging = Path(tmp)
         extracted = extract_input(source, staging)
         markdown = extracted.markdown.strip() + "\n"
-        blocks = parse_blocks(markdown, extracted.page_ranges)
+        document = SourceDocument(markdown)
+        blocks = parse_blocks(document, extracted.page_ranges)
         if not blocks:
             raise PaperError("未识别出可翻译的英文块，请检查 PDF 的文本层或原文语言。")
-        title, title_block = _title_info(markdown, blocks, extracted.title)
+        title, title_block = _title_info(document, blocks, extracted.title, extracted.page_ranges)
         warnings = list(extracted.warnings)
         if title is None and extracted.title and clean_metadata_title(extracted.title) is None:
             warnings.append("来源元数据题名看起来不是论文题名，已忽略；请用 --name 指定完整笔记名称。")
+        source_info = {"kind": source[0], "locator": source[1], "extraction": extracted.kind}
+        if extracted.input_sha256:
+            source_info["sha256"] = extracted.input_sha256
+        if source[0] == "arxiv":
+            if resolved := extracted.resolved_locator or versioned_arxiv_id(source[1]):
+                source_info["resolved_locator"] = resolved
+            else:
+                warnings.append("无法确认 arXiv 的确切版本；需要按版本查重时请使用带 vN 的链接。")
         meta = {
             "schema": 1,
-            "source": {"kind": source[0], "locator": source[1], "extraction": extracted.kind},
+            "protection_version": PROTECTION_VERSION,
+            "source": source_info,
             "slug": slug_for(source),
             "title": title,
             "title_block": title_block,
@@ -218,7 +257,7 @@ def prepare(source: tuple[str, str], path: Path) -> Work:
         if path.exists():
             raise PaperError(f"工作目录已经存在：{path}")
         staging.rename(path)
-    return Work(path, meta, markdown, blocks)
+    return Work(path, meta, document, blocks)
 
 
 def load(path: Path) -> Work:
@@ -228,11 +267,15 @@ def load(path: Path) -> Work:
         markdown = (path / "source.md").read_text(encoding="utf-8")
         if meta["schema"] != 1 or meta["source_sha256"] != _digest(markdown):
             raise PaperError("工作目录的原文或格式已变更，不能安全回填；请重新 prepare。")
+        protection = meta.get("protection_version", 1)
+        if type(protection) is not int or protection not in (1, PROTECTION_VERSION):
+            raise PaperError("工作目录使用了不支持的占位符版本；请用兼容版本的 paper2obs 续跑。")
+        document = SourceDocument(markdown)
         blocks = [Block(**b) for b in meta["blocks"]]
         if "title_block" not in meta:
             # Old manifests may have substituted the source filename or ID for a missing title.
-            meta["title"], meta["title_block"] = _title_info(markdown, blocks)
-        return Work(path, meta, markdown, blocks)
+            meta["title"], meta["title_block"] = _title_info(document, blocks, pages=meta.get("page_ranges", ()))
+        return Work(path, meta, document, blocks)
     except (OSError, TypeError, KeyError, ValueError) as exc:
         raise PaperError(f"无法读取工作目录 {path}：{exc}") from exc
 
@@ -240,8 +283,8 @@ def load(path: Path) -> Work:
 def plan_batches(work: Work, done: set[str], target_chars: int, read_chars: int) -> list[list[Block]]:
     if min(target_chars, read_chars) < 1:
         raise PaperError("读取预算和翻译预算必须大于零。")
-    chapters = work.chapter_starts()
-    offsets = work.offsets()
+    chapters = work.chapter_starts
+    offsets = work.document.offsets
     groups: list[list[Block]] = []
     chapter = -1
     count = 0
@@ -271,14 +314,21 @@ def select_blocks(work: Work, ids: list[str]) -> list[Block]:
     return blocks
 
 
-def reading_context(work: Work, targets: list[Block], budget: int) -> dict:
+def reading_context(work: Work, targets: list[Block], budget: int, *, include_markdown: bool = True) -> dict:
     if not targets or budget < 1:
         raise PaperError("无法为空翻译目标或非正预算构建上下文。")
-    offsets = work.offsets()
-    if len(work.markdown) <= budget:
-        return {"scope": "document", "from_line": 1, "to_line": len(offsets) - 1, "markdown": work.markdown}
+    offsets = work.document.offsets
 
-    starts = work.chapter_starts() + [len(offsets) - 1]
+    def context(scope, start, end):
+        data = {"scope": scope, "from_line": start + 1, "to_line": end}
+        if include_markdown:
+            data["markdown"] = work.markdown[offsets[start]:offsets[end]]
+        return data
+
+    if len(work.markdown) <= budget:
+        return context("document", 0, len(work.lines))
+
+    starts = (*work.chapter_starts, len(work.lines))
     first, last = targets[0].start, targets[-1].end
     lo, hi = starts[bisect_right(starts, first) - 1], starts[bisect_right(starts, last - 1)]
     if offsets[last] - offsets[first] > budget:
@@ -307,7 +357,7 @@ def reading_context(work: Work, targets: list[Block], budget: int) -> dict:
             start = before.start
         if after and offsets[after.end] - offsets[start] <= budget:
             end = after.end
-    return {"scope": scope, "from_line": start + 1, "to_line": end, "markdown": work.markdown[offsets[start]:offsets[end]]}
+    return context(scope, start, end)
 
 
 def global_context(work: Work, scope: str) -> dict:

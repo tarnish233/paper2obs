@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "paper2obs"
-version = "0.1.0"
+version = "0.2.0"
 description = "Turn arXiv papers and local PDFs into paragraph-aligned bilingual Obsidian notes"
 readme = "README.md"
 license = "AGPL-3.0-only"

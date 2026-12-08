@@ -1,10 +1,16 @@
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
+from importlib.resources import files
+import builtins
 import errno
 import json
 import os
 import stat
 from threading import Thread
+from urllib.error import HTTPError
 from urllib.parse import unquote
 
 import pytest
@@ -12,7 +18,7 @@ import pytest
 from paper2obs import PaperError
 from paper2obs.cli import main
 from paper2obs.extract import Extraction
-from paper2obs.protocol import batch_payload, mask, status, submit
+from paper2obs.protocol import batch_payload, checkpoint_writer, mask, status, submit
 from paper2obs.render import preflight, render
 from paper2obs.work import MD, load, prepare
 
@@ -66,6 +72,55 @@ def test_packet_keeps_the_whole_original(work):
     assert [r['id'] for r in packet['targets']] == [paragraph.id]
     assert packet['targets'][0]['protected'] == {'⟦K1⟧': '$L(x)$', '⟦K2⟧': '[1]', '⟦K3⟧': '3.5%'}
     assert mask(work.blocks[1]) == ('Method', {})
+
+
+def test_new_workspaces_protect_numbered_terms_and_reject_new_digits(tmp_path, monkeypatch):
+    source = "# A Short Paper\n\nA 7B model trains on 32K tokens in FP16 at a -1e-3 learning rate.\n"
+    monkeypatch.setattr("paper2obs.work.extract_input", lambda *_: Extraction(source, "pdf"))
+    work = prepare(("pdf", "paper.pdf"), tmp_path / "work")
+    block = work.blocks[1]
+    target = batch_payload(work, [block], 90000)["targets"][0]
+    protected = target["protected"]
+    assert list(protected.values()) == ["7B", "32K", "FP16", "-1e-3"]
+    with pytest.raises(PaperError, match="占位符"):
+        submit(work, json.dumps({"id": block.id, "zh": "用 64K token 训练了一个 70B 模型。"}))
+    markers = " ".join(protected)
+    with pytest.raises(PaperError, match="未受保护的数字"):
+        submit(work, json.dumps({"id": block.id, "zh": f"{markers} BF16"}))
+    assert submit(work, json.dumps({"id": block.id, "zh": f"保留数量 {markers}。"})) == 1
+
+
+def test_legacy_workspace_continues_to_use_its_original_placeholder_order(tmp_path, monkeypatch):
+    source = "# A Short Paper\n\nA 7B model [1] is trained on 32K tokens.\n"
+    monkeypatch.setattr("paper2obs.work.extract_input", lambda *_: Extraction(source, "pdf"))
+    work = prepare(("pdf", "paper.pdf"), tmp_path / "work")
+    manifest = work.path / "manifest.json"
+    meta = dict(work.meta)
+    del meta["protection_version"]
+    old_manifest = json.dumps(meta).encode("utf-8")
+    manifest.write_bytes(old_manifest)
+    rows = [{"id": work.blocks[0].id, "zh": "短论文"}, {"id": work.blocks[1].id, "zh": "训练 7B 模型 ⟦K1⟧。"}]
+    (work.path / "translations.jsonl").write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    legacy = load(work.path)
+    protected = batch_payload(legacy, legacy.blocks[1:], 90000)["targets"][0]["protected"]
+    assert protected == {"⟦K1⟧": "[1]"}
+    assert status(legacy).ok
+    note, _ = render(legacy, tmp_path / "out")
+    assert "训练 7B 模型 [1]。" in note.read_text(encoding="utf-8")
+    assert manifest.read_bytes() == old_manifest
+
+
+def test_same_workspace_has_one_writer_and_the_lock_is_released(work, tmp_path, monkeypatch, capsys):
+    rows = chinese_fixture(work)
+    monkeypatch.setattr("paper2obs.cli.complete", lambda *_: pytest.fail("must not pay while a workspace is locked"))
+    with checkpoint_writer(work) as first:
+        with pytest.raises(PaperError, match="已有写入者"):
+            submit(work, json.dumps(rows[1]))
+        assert main(["translate", "2401.00001", "--work", str(work.path), "--out", str(tmp_path / "out")]) == 1
+        assert "已有写入者" in capsys.readouterr().err
+        assert first(json.dumps(rows[0])) == 1
+    assert submit(load(work.path), json.dumps(rows[1])) == 1
+    assert len(status(work).values) == 2
 
 
 def test_invalid_batch_not_committed(work):
@@ -257,8 +312,12 @@ def test_legacy_manifest_rechecks_title_without_rewriting_work(tmp_path, monkeyp
     assert manifest.read_bytes() == old_bytes
 
 
-@pytest.mark.parametrize('target_name', ['Method-X：一篇短论文.md', 'Method-X.assets'])
-def test_explicit_name_conflict_is_checked_before_translation(work, tmp_path, monkeypatch, capsys, target_name):
+@pytest.mark.parametrize(('target_name', 'naming'), [
+    ('Method-X：一篇短论文.md', ['--name', 'Method-X：一篇短论文']),
+    ('Method-X.assets', ['--method', 'Method-X']),
+    ('Method-X.assets', ['--name', 'Method-X']),
+])
+def test_explicit_name_conflict_is_checked_before_translation(work, tmp_path, monkeypatch, capsys, target_name, naming):
     out = tmp_path / 'out'
     out.mkdir()
     target = existing = out / target_name
@@ -267,12 +326,118 @@ def test_explicit_name_conflict_is_checked_before_translation(work, tmp_path, mo
         existing = target / 'curve.svg'
     existing.write_text('Keep existing output.', encoding='utf-8')
     monkeypatch.setattr('paper2obs.cli.complete', lambda *_: pytest.fail('must not call API'))
-    naming = ['--method', 'Method-X'] if target.suffix == '.assets' else ['--name', target.stem]
     assert main(['translate', '2401.00001', '--work', str(work.path), '--out', str(out), *naming]) == 1
     error = capsys.readouterr().err
     assert '不会覆盖' in error and target_name in error
     assert list(out.iterdir()) == [target]
     assert existing.read_text(encoding='utf-8') == 'Keep existing output.'
+
+
+def test_preflight_uses_a_title_already_in_the_checkpoint(work, tmp_path, monkeypatch, capsys):
+    submit(work, json.dumps(chinese_fixture(work)[0]))
+    note = tmp_path / '一篇短论文.md'
+    note.write_text('Existing note', encoding='utf-8')
+    monkeypatch.setattr('paper2obs.cli.complete', lambda *_: pytest.fail('must not call API'))
+    assert main(['translate', '2401.00001', '--work', str(work.path), '--out', str(tmp_path)]) == 1
+    assert '不会覆盖' in capsys.readouterr().err
+    assert note.read_text(encoding='utf-8') == 'Existing note'
+
+
+def test_asset_directory_conflict_depends_on_what_will_be_published(tmp_path, monkeypatch):
+    source = '# A Short Paper\n\nBody text.\n\n## References\n\n![Reference figure](./assets/curve.svg)\n'
+
+    def fixture(locator, stage):
+        fake_extract(locator, stage)
+        return Extraction(source, 'arxiv-html')
+
+    monkeypatch.setattr('paper2obs.work.extract_input', fixture)
+    work = prepare(('arxiv', '2401.00001'), tmp_path / 'work')
+    submit(work, json.dumps([{'id': b.id, 'zh': '译文。'} for b in work.blocks]))
+    out = tmp_path / 'out'
+    existing = out / 'Method.assets'
+    existing.mkdir(parents=True)
+    (existing / 'keep.txt').write_text('untouched', encoding='utf-8')
+    with pytest.raises(PaperError, match=r'Method\.assets'):
+        preflight(work, out, name='Method', include_backmatter=True)
+    assert preflight(work, out, name='Method') == []
+    note, attachments = render(work, out, name='Method')
+    assert attachments is None and 'curve.svg' not in note.read_text(encoding='utf-8')
+    assert list(existing.iterdir()) == [existing / 'keep.txt']
+
+
+def test_asset_rewriting_only_changes_actual_markdown_images(tmp_path, monkeypatch):
+    source = '''# A Short Paper
+
+Markdown examples should be kept as literal code.
+
+```markdown
+![Fenced](./assets/not-a-file.png)
+```
+
+The example `![Inline code](./assets/also-not-a-file.png)` differs from this ![Real image](./assets/curve.svg).
+'''
+
+    def fixture(locator, stage):
+        fake_extract(locator, stage)
+        return Extraction(source, 'arxiv-html')
+
+    monkeypatch.setattr('paper2obs.work.extract_input', fixture)
+    work = prepare(('arxiv', '2401.00001'), tmp_path / 'work')
+    rows = [{'id': b.id, 'zh': '译文。' + ' '.join(mask(b)[1])} for b in work.blocks]
+    submit(work, json.dumps(rows))
+    note, attachments = render(work, tmp_path / 'out', method='Method')
+    text = note.read_text(encoding='utf-8')
+    assert '```markdown\n![Fenced](./assets/not-a-file.png)\n```' in text
+    assert '`![Inline code](./assets/also-not-a-file.png)`' in text
+    assert './assets/curve.svg' not in text and text.count('./Method.assets/curve.svg') == 2
+    assert [p.name for p in attachments.iterdir()] == ['curve.svg']
+
+
+def test_publish_rolls_back_exclusive_create_failure(work, tmp_path, monkeypatch):
+    submit(work, json.dumps(chinese_fixture(work)))
+    out = tmp_path / 'out'
+
+    def unsupported(*_):
+        raise OSError(errno.ENOTSUP, 'no hard links')
+
+    class FailWriting:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def write(self, text):
+            self.stream.write(text[:12])
+            raise OSError(errno.ENOSPC, 'simulated full disk')
+
+        def __exit__(self, *_):
+            self.stream.close()
+
+    with monkeypatch.context() as m:
+        m.setattr('paper2obs.render.os.link', unsupported)
+        m.setattr('paper2obs.render.open', lambda *a, **kw: FailWriting(builtins.open(*a, **kw)), raising=False)
+        with pytest.raises(PaperError, match='simulated full disk'):
+            render(work, out, name='Note')
+    assert list(out.iterdir()) == []
+    assert render(work, out, name='Note')[0].is_file()
+
+
+def test_publish_rolls_back_attachments_on_interrupt(work, tmp_path, monkeypatch):
+    submit(work, json.dumps(chinese_fixture(work)))
+    out = tmp_path / 'out'
+    out.mkdir()
+    existing = out / 'Unrelated.md'
+    existing.write_text('untouched', encoding='utf-8')
+
+    def interrupted(*_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr('paper2obs.render.shutil.copy2', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        render(work, out, name='Note')
+    assert list(out.iterdir()) == [existing]
+    assert existing.read_text(encoding='utf-8') == 'untouched'
 
 
 def test_reading_output_omits_only_named_backmatter(tmp_path, monkeypatch):
@@ -324,7 +489,10 @@ This appendix follows the bibliography.
     assert 'A brief thank-you' not in result and 'bibliography entry.' not in result
     assert '>**Acknowledgments:**</span>' not in result and '>6. References</span>' not in result
     assert '```markdown\n## References\n```' in result
-    assert '### Appendix A: Additional results' in result and 'This appendix follows' in result
+    assert '<span lang="en">Appendix A: Additional results</span>' in result
+    assert '> > This appendix follows the bibliography.\n' in result
+    assert any(b.text == 'This appendix follows the bibliography.' for b in work.blocks)
+    assert status(work).ok
     assert {p.name for p in attachments.iterdir()} == {'body.svg'}
 
     full = tmp_path / 'full'
@@ -399,6 +567,65 @@ def test_css_can_be_exported_without_a_vault(capsys):
     assert 'grid-template-columns: repeat(2, minmax(0, 1fr));' in css
 
 
+def test_css_install_is_idempotent_and_does_not_change_appearance(tmp_path, capsys):
+    vault = tmp_path / '我的 Vault'
+    settings = vault / '.obsidian'
+    settings.mkdir(parents=True)
+    appearance = settings / 'appearance.json'
+    config = b'{"enabledCssSnippets": ["another-snippet"]}\n'
+    appearance.write_bytes(config)
+    expected = files('paper2obs').joinpath('paper2obs-columns.css').read_bytes()
+
+    args = ['css', '--install', '--vault', str(vault)]
+    assert main(args) == 0
+    target = settings / 'snippets' / 'paper2obs-columns.css'
+    assert target.read_bytes() == expected
+    output = capsys.readouterr().out
+    assert str(target.resolve()) in output and 'CSS 代码片段' in output
+
+    os.utime(target, (1_000_000_000, 1_000_000_000))
+    mtime = target.stat().st_mtime_ns
+    assert main(args) == 0
+    assert '内容一致' in capsys.readouterr().out
+    assert target.stat().st_mtime_ns == mtime
+    assert appearance.read_bytes() == config
+
+
+def test_css_install_preserves_a_custom_snippet(tmp_path, capsys):
+    target = tmp_path / '.obsidian' / 'snippets' / 'paper2obs-columns.css'
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b'/* custom CSS */\n')
+    assert main(['css', '--install', '--vault', str(tmp_path)]) == 1
+    error = capsys.readouterr().err
+    assert '未覆盖' in error and str(target.resolve()) in error
+    assert target.read_bytes() == b'/* custom CSS */\n'
+    assert not (tmp_path / '.obsidian' / 'appearance.json').exists()
+
+
+def test_css_install_requires_both_flags_and_an_initialized_vault(tmp_path, capsys):
+    for args in (['--install'], ['--vault', str(tmp_path)]):
+        assert main(['css', *args]) == 1
+        assert '同时指定 --install 和 --vault' in capsys.readouterr().err
+    assert main(['css', '--install', '--vault', str(tmp_path)]) == 1
+    assert 'Vault 根目录' in capsys.readouterr().err
+    assert not (tmp_path / '.obsidian').exists()
+
+
+def test_css_install_does_not_write_through_a_symlinked_snippets_directory(tmp_path, capsys):
+    vault = tmp_path / 'Vault'
+    settings = vault / '.obsidian'
+    settings.mkdir(parents=True)
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    try:
+        (settings / 'snippets').symlink_to(shared, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip('directory symlinks are unavailable')
+    assert main(['css', '--install', '--vault', str(vault)]) == 1
+    assert '符号链接' in capsys.readouterr().err
+    assert list(shared.iterdir()) == []
+
+
 @pytest.mark.parametrize(('source', 'zh', 'title_zh', 'aliases'), [
     ('# Model 42: "Search"', '模型 ⟦K1⟧: "检索" [A*]',
      '模型 42: "检索" [A*]', ['Model 42: "Search"', '模型 42: "检索" [A*]']),
@@ -417,6 +644,50 @@ def test_render_title_properties(source, zh, title_zh, aliases, tmp_path, monkey
     assert props.get('title_zh') == title_zh
     if '[A*]' in zh:
         assert r'\[A\*\]' in body  # escape for Markdown, not for the alias or title property
+
+
+def test_retry_after_parses_both_formats_and_does_not_retry_early(monkeypatch):
+    from paper2obs.api import ApiSettings, _retry_delay, complete
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert _retry_delay({"Retry-After": format_datetime(now + timedelta(seconds=17), usegmt=True)}, 1, now=now) == 17
+    assert _retry_delay({"Retry-After": format_datetime(now - timedelta(seconds=17), usegmt=True)}, 1, now=now) == 0
+    assert _retry_delay({"Retry-After": "invalid"}, 3, now=now) == 8
+    calls = []
+    settings = ApiSettings("http://127.0.0.1:1/v1/chat/completions", "test-double", "")
+
+    class Unavailable:
+        def open(self, *_args, **_kwargs):
+            calls.append(1)
+            raise HTTPError(settings.endpoint, 429, "Busy", {"Retry-After": "120"}, None)
+
+    monkeypatch.setattr("paper2obs.api.build_opener", lambda *_: Unavailable())
+    monkeypatch.setattr("paper2obs.api.time.sleep", lambda *_: pytest.fail("must not retry before Retry-After"))
+    with pytest.raises(PaperError, match="Retry-After"):
+        complete(settings, {})
+    assert calls == [1]
+
+
+def test_truncated_api_response_is_a_recoverable_cli_error(monkeypatch):
+    from paper2obs.api import ApiSettings, complete
+
+    class Truncated:
+        def open(self, *_args, **_kwargs):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def read(self, _):
+            raise IncompleteRead(b"incomplete")
+
+    monkeypatch.setattr("paper2obs.api.build_opener", lambda *_: Truncated())
+    settings = ApiSettings("http://127.0.0.1:1/v1/chat/completions", "test-double", "")
+    with pytest.raises(PaperError, match="同一工作目录续跑"):
+        complete(settings, {})
 
 
 def test_api_retries_transient_failures_and_stops_on_client_errors(monkeypatch, capsys):

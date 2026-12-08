@@ -17,7 +17,7 @@ paper2obs --help
 ## Skill 与 Obsidian
 
 - 用 Skill Studio 或 Agent 自带的安装方式部署 `skills/paper2obs/`。已有同名 Skill 时，更新一份就好，不要重复安装。Skill 使用 `paper2obs` CLI 和当前 Agent 的模型，不另配翻译 API。
-- 启用 `paper2obs-columns.css` 作为 Obsidian CSS 代码片段，在阅读视图查看左英右中。也可以用 `paper2obs css` 导出同一份 CSS。安装脚本不会修改 Vault。
+- 在 Obsidian 打开 Vault 后，运行 `paper2obs css --install --vault "/你的/Vault"`（未安装 CLI 可用 `./app/paper2obs`）。再到「设置 → 外观 → CSS 代码片段」启用 `paper2obs-columns`，用阅读视图查看。安装脚本不修改 Vault；CSS 命令不改设置、不覆盖自定义片段。`paper2obs css` 仍可只导出 CSS。
 - 本地 PDF 提取可以离线运行；arXiv 导入需要网络。独立终端的 `translate` 才需要设置模型和 OpenAI 兼容接口配置。
 
 本包及其捆绑的 PyMuPDF/MuPDF 按 AGPL-3.0-only 发布；第三方声明和对应源码见包内 `THIRD_PARTY_NOTICES.md` 与 `LICENSE`。这是未做 Developer ID 签名和公证的构建。

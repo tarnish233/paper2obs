@@ -9,8 +9,8 @@ import sys
 
 from . import PaperError
 from .api import ApiSettings, complete
-from .extract import slug_for, source_locator
-from .protocol import batch_payload, status, submit
+from .extract import file_sha256, slug_for, source_locator
+from .protocol import BatchRejected, Status, batch_payload, checkpoint_writer, status, submit
 from .render import preflight, render
 from .work import READ_CHARS, TARGET_CHARS, load, plan_batches, prepare, reading_context, select_blocks
 
@@ -69,7 +69,11 @@ def parser():
     _render_options(command)
     _budgets(command)
     _json_option(command)
-    s.add_parser("css", help="输出 Obsidian 左右对照的 CSS 片段，不修改 Vault").set_defaults(json=False)
+    command = s.add_parser("css", help="导出或安装 Obsidian 左右对照的 CSS 片段",
+                           description="默认输出 CSS 到标准输出；安装时同时指定 --install 和 --vault。")
+    command.add_argument("--install", action="store_true", help="安装片段，不修改 Obsidian 设置")
+    command.add_argument("--vault", type=Path, help="已初始化的 Obsidian Vault 根目录（含 .obsidian）")
+    command.set_defaults(json=False)
     return p
 
 
@@ -85,12 +89,15 @@ def _workspace(input_value, path, resume=False):
         actual = work.meta["source"]
         if (actual["kind"], actual["locator"]) != source:
             raise PaperError(f"工作目录属于另一篇论文：{work.path}。请指定新的 --work。")
+        if source[0] == "pdf" and actual.get("sha256") and file_sha256(Path(source[1])) != actual["sha256"]:
+            raise PaperError(f"原 PDF 内容已改变：{source[1]}。请指定新的 --work。")
         return work
     return prepare(source, path)
 
 
-def _pending(work, args):
-    report = status(work)
+def _pending(work, args, report: Status | None = None):
+    if report is None:
+        report = status(work)
     if report.errors:
         raise PaperError("工作目录的译文校验失败，请先运行 check。\n" + "\n".join(report.errors[:8]))
     return plan_batches(work, set(report.values), args.target_chars, args.read_chars)
@@ -103,10 +110,46 @@ def _render(work, args):
           f"笔记：{note}" + (f"\n附件：{assets}" if assets else "") + "".join(f"\n提示：{w}" for w in warnings))
 
 
+def _css(args):
+    if args.install != (args.vault is not None):
+        raise PaperError("安装 CSS 请同时指定 --install 和 --vault VAULT；仅导出请用 paper2obs css。")
+    css = files("paper2obs").joinpath("paper2obs-columns.css")
+    if not args.install:
+        sys.stdout.write(css.read_text(encoding="utf-8"))
+        return
+
+    vault = args.vault.expanduser().resolve()
+    settings = vault / ".obsidian"
+    if not settings.is_dir():
+        raise PaperError(f"请指定已在 Obsidian 中打开过的 Vault 根目录（含 .obsidian）：{vault}")
+    snippets = settings / "snippets"
+    if settings.is_symlink() or snippets.is_symlink():
+        raise PaperError(f".obsidian 和 snippets 不能是符号链接：{snippets}")
+    snippets.mkdir(exist_ok=True)
+    target = snippets / css.name
+    contents = css.read_bytes()
+    try:
+        stream = target.open("xb")
+    except FileExistsError:
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != contents:
+            raise PaperError(f"CSS 片段路径已存在，未覆盖：{target}。如需安装内置版本，请先备份并移走原片段。") from None
+        result = "CSS 片段已存在且内容一致"
+    else:
+        try:
+            with stream:
+                stream.write(contents)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        result = "已安装 CSS 片段"
+    print(f"{result}：{target}")
+    print("若尚未启用，请在 Obsidian「设置 → 外观 → CSS 代码片段」启用 paper2obs-columns，再切换到阅读视图。")
+
+
 def _run(args):
     command = args.command
     if command == "css":
-        sys.stdout.write(files("paper2obs").joinpath("paper2obs-columns.css").read_text(encoding="utf-8"))
+        _css(args)
         return 0
     if command == "prepare":
         work = _workspace(args.input, args.work)
@@ -118,27 +161,30 @@ def _run(args):
         return 0
     if command == "translate":
         work = _workspace(args.input, args.work, resume=True)
-        for path in preflight(work, args.out, name=args.name, method=args.method):
-            print(f"提示：按未翻译题名预测的笔记已存在；翻译后若同名，render 会拒绝写入：{path}", file=sys.stderr)
-        groups = _pending(work, args)
-        if groups:
-            config = ApiSettings.from_env(args.model)
-            for i, group in enumerate(groups, 1):
-                payload = batch_payload(work, group, args.read_chars)
-                print(f"[{i}/{len(groups)}] 翻译 {len(group)} 块；读取 {payload['read_context']['scope']}", file=sys.stderr)
-                feedback = ""
-                expected = {b.id for b in group}
-                for attempt in range(2):
-                    raw = complete(config, payload, feedback)
-                    try:
-                        submit(work, raw, expected)
-                    except PaperError as exc:
-                        if attempt == 1:
-                            raise PaperError(f"批次未通过校验；已通过的批次可续跑。{exc}") from exc
-                        feedback = str(exc)[:2000]
-                    else:
-                        break
-        _render(work, args)
+        with checkpoint_writer(work) as save:
+            report = status(work)
+            groups = _pending(work, args, report)
+            for path in preflight(work, args.out, name=args.name, method=args.method, values=report.values,
+                                  include_backmatter=args.include_backmatter):
+                print(f"提示：按未翻译题名预测的输出已存在；翻译后若同名，render 会拒绝写入：{path}", file=sys.stderr)
+            if groups:
+                config = ApiSettings.from_env(args.model)
+                for i, group in enumerate(groups, 1):
+                    payload = batch_payload(work, group, args.read_chars)
+                    print(f"[{i}/{len(groups)}] 翻译 {len(group)} 块；读取 {payload['read_context']['scope']}", file=sys.stderr)
+                    feedback = ""
+                    expected = {b.id for b in group}
+                    for attempt in range(2):
+                        raw = complete(config, payload, feedback)
+                        try:
+                            save(raw, expected)
+                        except BatchRejected as exc:
+                            if attempt == 1:
+                                raise PaperError(f"批次未通过校验；已通过的批次可续跑。{exc}") from exc
+                            feedback = str(exc)[:2000]
+                        else:
+                            break
+            _render(work, args)
         return 0
 
     work = load(args.work)
@@ -146,10 +192,11 @@ def _run(args):
         groups = _pending(work, args)
         rows = []
         for i, group in enumerate(groups, 1):
-            context = reading_context(work, group, args.read_chars)
+            context = reading_context(work, group, args.read_chars, include_markdown=False)
+            offsets = work.document.offsets
+            chars = offsets[context["to_line"]] - offsets[context["from_line"] - 1]
             rows.append({"index": i, "ids": [b.id for b in group], "target_chars": sum(len(b.text) for b in group),
-                         "scope": context["scope"], "from_line": context["from_line"], "to_line": context["to_line"],
-                         "read_chars": len(context["markdown"])})
+                         **context, "read_chars": chars})
         human = "\n".join(f"{r['index']}: {', '.join(r['ids'])}｜读取 {r['scope']} 第 {r['from_line']}–{r['to_line']} 行" for r in rows)
         _emit({"source_md": str(work.path / "source.md"), "batches": rows}, args.json, human or "没有待翻译的块。")
     elif command == "batch":
@@ -163,9 +210,7 @@ def _run(args):
             if not 1 <= index <= len(groups):
                 raise PaperError(f"批次序号必须在 1–{len(groups)} 之间。")
             targets = groups[index - 1]
-        payload = batch_payload(work, targets, args.read_chars)
-        if args.targets_only:
-            payload["read_context"].pop("markdown")
+        payload = batch_payload(work, targets, args.read_chars, include_markdown=not args.targets_only)
         data = {"source_md": str(work.path / "source.md"), "targets": payload["targets"],
                 "global_context": payload["global_context"], "read_context": payload["read_context"]}
         _emit(data, True, "")
@@ -195,7 +240,8 @@ def main(argv=None) -> int:
         print(json.dumps({"error": error}, ensure_ascii=False) if args.json else f"错误：{error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("已中断；通过校验的译文保存在工作目录，可续跑。", file=sys.stderr)
+        message = "已中断。" if args.command == "css" else "已中断；通过校验的译文保存在工作目录，可续跑。"
+        print(message, file=sys.stderr)
         return 130
 
 

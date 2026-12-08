@@ -19,8 +19,10 @@ standalone macOS release, their licenses, and where their corresponding sources 
 | certifi | 2026.11.20 | MPL-2.0 | `app/_internal/*.dist-info/licenses/` | [certifi 2026.11.20](https://pypi.org/project/certifi/2026.11.20/) |
 
 The standalone build bundles Python **3.13.13** (PSF-2.0) and the following native
-libraries from conda-forge. `THIRD_PARTY_LICENSES/` contains the license files that
-conda-forge shipped with those packages.
+libraries from conda-forge. The release environment is specified in the source
+repository's `packaging/macos/environment.yml`.
+`THIRD_PARTY_LICENSES/` contains the license files that conda-forge shipped
+with those packages.
 
 | Native component | Version | License | Source archive (conda-forge recipe) |
 |---|---:|---|---|
